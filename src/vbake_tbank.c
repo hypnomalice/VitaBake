@@ -1,4 +1,10 @@
 /* SPDX-License-Identifier: MIT */
+#if !defined(_WIN32) && !defined(__vita__)
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
+
 #include "vbake_internal.h"
 
 #include <stdio.h>
@@ -6,6 +12,10 @@
 #ifdef __vita__
 #include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
+#elif defined(_WIN32)
+#include <windows.h>
+#else
+#include <pthread.h>
 #endif
 
 struct VbakeTexBank {
@@ -16,8 +26,10 @@ struct VbakeTexBank {
     uint32_t       data_offset;
     size_t         total_size;
 
-    /* Compact metadata buffer [0 .. data_offset) always in RAM (~a few KB) */
-    uint8_t       *meta_buf;
+    /* Compact metadata view [0 .. data_offset): points directly into mem_blob when memory-backed,
+     * or owned_meta when file-backed (avoids redundant copy on open_mem). */
+    const uint8_t *meta_buf;
+    uint8_t       *owned_meta;
     size_t         meta_size;
 
     /* Memory-backed mode (non-NULL when opened via vbake_tbank_open_mem) */
@@ -29,6 +41,12 @@ struct VbakeTexBank {
     SceUID         io_fd;
 #else
     FILE          *fp;
+#if defined(_WIN32)
+    CRITICAL_SECTION fp_mtx;
+#else
+    pthread_mutex_t fp_mtx;
+#endif
+    bool           fp_mtx_ok;
 #endif
 };
 
@@ -47,9 +65,15 @@ static bool parse_tex_entry(const VbakeTexBank *bank, uint32_t idx, VbakeTexEntr
     uint8_t  tflags   = ent[34];
     uint32_t src_b    = vbake_rd32(ent + 36);
 
+    if (fmt > (uint8_t)VBAKE_TEX_P8_RGBA) return false;
     if (name_off >= bank->meta_size) return false;
-    if ((size_t)data_off + (size_t)data_sz > bank->total_size) return false;
-    if (pal_sz > 0u && ((size_t)pal_off + (size_t)pal_sz > bank->total_size)) return false;
+    if ((size_t)data_sz > bank->total_size || (size_t)data_off > bank->total_size - (size_t)data_sz) {
+        return false;
+    }
+    if (pal_sz > 0u &&
+        ((size_t)pal_sz > bank->total_size || (size_t)pal_off > bank->total_size - (size_t)pal_sz)) {
+        return false;
+    }
 
     const uint8_t *name_ptr = bank->meta_buf + name_off;
     if (memchr(name_ptr, '\0', bank->meta_size - name_off) == NULL) return false;
@@ -80,8 +104,8 @@ static bool validate_tbank_header(const uint8_t *hdr, size_t total_size, VbakeTe
 
     if (ver != VBAKE_TBANK_VERSION) return false;
     if (dir_off < VBAKE_TBANK_HDR_SIZE || str_off < dir_off || data_off < str_off) return false;
-    if (data_off > total_size) return false;
-    if ((size_t)dir_off + (size_t)count * VBAKE_TBANK_DIR_SIZE > str_off) return false;
+    if ((size_t)data_off > total_size) return false;
+    if ((size_t)count > (size_t)(str_off - dir_off) / VBAKE_TBANK_DIR_SIZE) return false;
 
     bank->count       = count;
     bank->flags       = flags;
@@ -117,13 +141,8 @@ VbakeTexBank *vbake_tbank_open_mem(const void *data, size_t bytes, bool copy_buf
         bank->mem_blob = (const uint8_t *)data;
     }
 
-    bank->meta_buf  = (uint8_t *)malloc(bank->data_offset);
-    if (!bank->meta_buf) {
-        free(bank->owned_mem);
-        free(bank);
-        return NULL;
-    }
-    memcpy(bank->meta_buf, bank->mem_blob, bank->data_offset);
+    /* Zero redundant metadata copy: mem_blob stays valid for the lifetime of bank */
+    bank->meta_buf  = bank->mem_blob;
     bank->meta_size = bank->data_offset;
     return bank;
 }
@@ -143,7 +162,9 @@ VbakeTexBank *vbake_tbank_open_file(const char *path) {
         return NULL;
     }
     SceIoStat st;
-    if (sceIoGetstatByFd(bank->io_fd, &st) < 0 || st.st_size < (SceOff)VBAKE_TBANK_HDR_SIZE) {
+    if (sceIoGetstatByFd(bank->io_fd, &st) < 0 ||
+        st.st_size < (SceOff)VBAKE_TBANK_HDR_SIZE ||
+        (uint64_t)st.st_size > (uint64_t)SIZE_MAX) {
         sceIoClose(bank->io_fd);
         free(bank);
         return NULL;
@@ -160,17 +181,26 @@ VbakeTexBank *vbake_tbank_open_file(const char *path) {
         free(bank);
         return NULL;
     }
-    if (fseek(bank->fp, 0, SEEK_END) != 0) { fclose(bank->fp); free(bank); return NULL; }
-    long sz = ftell(bank->fp);
-    if (sz < (long)VBAKE_TBANK_HDR_SIZE || fseek(bank->fp, 0, SEEK_SET) != 0) {
+#if defined(_WIN32)
+    InitializeCriticalSection(&bank->fp_mtx);
+    bank->fp_mtx_ok = true;
+#else
+    if (pthread_mutex_init(&bank->fp_mtx, NULL) != 0) {
         fclose(bank->fp);
         free(bank);
         return NULL;
     }
+    bank->fp_mtx_ok = true;
+#endif
+    if (fseek(bank->fp, 0, SEEK_END) != 0) { vbake_tbank_close(bank); return NULL; }
+    long sz = ftell(bank->fp);
+    if (sz < (long)VBAKE_TBANK_HDR_SIZE || fseek(bank->fp, 0, SEEK_SET) != 0) {
+        vbake_tbank_close(bank);
+        return NULL;
+    }
     file_size = (size_t)sz;
     if (fread(hdr, 1, VBAKE_TBANK_HDR_SIZE, bank->fp) != VBAKE_TBANK_HDR_SIZE) {
-        fclose(bank->fp);
-        free(bank);
+        vbake_tbank_close(bank);
         return NULL;
     }
 #endif
@@ -180,21 +210,28 @@ VbakeTexBank *vbake_tbank_open_file(const char *path) {
         return NULL;
     }
 
-    bank->meta_buf = (uint8_t *)malloc(bank->data_offset);
-    if (!bank->meta_buf) {
+    bank->owned_meta = (uint8_t *)malloc(bank->data_offset);
+    if (!bank->owned_meta) {
         vbake_tbank_close(bank);
         return NULL;
     }
+    bank->meta_buf  = bank->owned_meta;
     bank->meta_size = bank->data_offset;
 
 #ifdef __vita__
-    if (sceIoPread(bank->io_fd, bank->meta_buf, bank->data_offset, 0) != (int)bank->data_offset) {
-        vbake_tbank_close(bank);
-        return NULL;
+    uint32_t done = 0u;
+    while (done < bank->data_offset) {
+        int n = sceIoPread(bank->io_fd, bank->owned_meta + done,
+                           bank->data_offset - done, (SceOff)done);
+        if (n <= 0) {
+            vbake_tbank_close(bank);
+            return NULL;
+        }
+        done += (uint32_t)n;
     }
 #else
     if (fseek(bank->fp, 0, SEEK_SET) != 0 ||
-        fread(bank->meta_buf, 1, bank->data_offset, bank->fp) != bank->data_offset) {
+        fread(bank->owned_meta, 1, bank->data_offset, bank->fp) != bank->data_offset) {
         vbake_tbank_close(bank);
         return NULL;
     }
@@ -208,8 +245,15 @@ void vbake_tbank_close(VbakeTexBank *bank) {
     if (bank->io_fd >= 0) sceIoClose(bank->io_fd);
 #else
     if (bank->fp) fclose(bank->fp);
+    if (bank->fp_mtx_ok) {
+#if defined(_WIN32)
+        DeleteCriticalSection(&bank->fp_mtx);
+#else
+        pthread_mutex_destroy(&bank->fp_mtx);
 #endif
-    free(bank->meta_buf);
+    }
+#endif
+    free(bank->owned_meta);
     free(bank->owned_mem);
     free(bank);
 }
@@ -253,10 +297,13 @@ VbakeResult vbake_tbank_find_name(const VbakeTexBank *bank, const char *name,
     return r;
 }
 
-static VbakeResult read_range(const VbakeTexBank *bank, uint32_t offset, uint32_t size,
-                              void *dst, size_t dst_capacity) {
+VbakeResult vbake_tbank_read_range_internal(const VbakeTexBank *bank, uint32_t offset,
+                                            uint32_t size, void *dst, size_t dst_capacity) {
     if (!bank || !dst || dst_capacity < (size_t)size) return VBAKE_ERR_INVALID_ARG;
-    if ((size_t)offset + (size_t)size > bank->total_size) return VBAKE_ERR_FORMAT;
+    if ((size_t)size > bank->total_size || (size_t)offset > bank->total_size - (size_t)size) {
+        return VBAKE_ERR_FORMAT;
+    }
+    if (size == 0u) return VBAKE_OK;
 
     if (bank->mem_blob) {
         memcpy(dst, bank->mem_blob + offset, size);
@@ -267,41 +314,62 @@ static VbakeResult read_range(const VbakeTexBank *bank, uint32_t offset, uint32_
     uint8_t *out = (uint8_t *)dst;
     uint32_t done = 0u;
     while (done < size) {
-        int n = sceIoPread(bank->io_fd, out + done, size - done, (SceOff)(offset + done));
+        int n = sceIoPread(bank->io_fd, out + done, size - done,
+                           (SceOff)offset + (SceOff)done);
         if (n <= 0) return VBAKE_ERR_IO;
         done += (uint32_t)n;
     }
     return VBAKE_OK;
 #else
     if (!bank->fp) return VBAKE_ERR_IO;
-    if (fseek(bank->fp, (long)offset, SEEK_SET) != 0) return VBAKE_ERR_IO;
-    if (fread(dst, 1, size, bank->fp) != size) return VBAKE_ERR_IO;
-    return VBAKE_OK;
+    VbakeTexBank *mut = (VbakeTexBank *)bank;
+    if (mut->fp_mtx_ok) {
+#if defined(_WIN32)
+        EnterCriticalSection(&mut->fp_mtx);
+#else
+        pthread_mutex_lock(&mut->fp_mtx);
+#endif
+    }
+    VbakeResult res = VBAKE_OK;
+    if (fseek(mut->fp, (long)offset, SEEK_SET) != 0 ||
+        fread(dst, 1, size, mut->fp) != size) {
+        res = VBAKE_ERR_IO;
+    }
+    if (mut->fp_mtx_ok) {
+#if defined(_WIN32)
+        LeaveCriticalSection(&mut->fp_mtx);
+#else
+        pthread_mutex_unlock(&mut->fp_mtx);
+#endif
+    }
+    return res;
 #endif
 }
 
 VbakeResult vbake_tbank_read_data(const VbakeTexBank *bank, const VbakeTexEntry *entry,
                                   void *dst, size_t dst_capacity) {
     if (!bank || !entry) return VBAKE_ERR_INVALID_ARG;
-    return read_range(bank, entry->data_offset, entry->data_size, dst, dst_capacity);
+    return vbake_tbank_read_range_internal(bank, entry->data_offset, entry->data_size, dst, dst_capacity);
 }
 
 VbakeResult vbake_tbank_read_palette(const VbakeTexBank *bank, const VbakeTexEntry *entry,
                                      void *dst, size_t dst_capacity) {
     if (!bank || !entry) return VBAKE_ERR_INVALID_ARG;
     if (entry->palette_size == 0u) return VBAKE_ERR_NOT_FOUND;
-    return read_range(bank, entry->palette_offset, entry->palette_size, dst, dst_capacity);
+    return vbake_tbank_read_range_internal(bank, entry->palette_offset, entry->palette_size, dst, dst_capacity);
 }
 
 const void *vbake_tbank_mem_data_ptr(const VbakeTexBank *bank, const VbakeTexEntry *entry) {
     if (!bank || !entry || !bank->mem_blob) return NULL;
-    if ((size_t)entry->data_offset + (size_t)entry->data_size > bank->total_size) return NULL;
+    if ((size_t)entry->data_size > bank->total_size ||
+        (size_t)entry->data_offset > bank->total_size - (size_t)entry->data_size) return NULL;
     return bank->mem_blob + entry->data_offset;
 }
 
 const void *vbake_tbank_mem_palette_ptr(const VbakeTexBank *bank, const VbakeTexEntry *entry) {
     if (!bank || !entry || !bank->mem_blob || entry->palette_size == 0u) return NULL;
-    if ((size_t)entry->palette_offset + (size_t)entry->palette_size > bank->total_size) return NULL;
+    if ((size_t)entry->palette_size > bank->total_size ||
+        (size_t)entry->palette_offset > bank->total_size - (size_t)entry->palette_size) return NULL;
     return bank->mem_blob + entry->palette_offset;
 }
 

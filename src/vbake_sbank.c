@@ -1,4 +1,10 @@
 /* SPDX-License-Identifier: MIT */
+#if !defined(_WIN32) && !defined(__vita__)
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
+
 #include "vbake_internal.h"
 
 #include <stdio.h>
@@ -15,7 +21,9 @@ struct VbakeShaderBank {
 };
 
 static void *alloc_aligned16(size_t size) {
+    if (size > SIZE_MAX - 15u) return NULL;
     size_t aligned = vbake_align_up(size, 16u);
+    if (aligned == 0u) aligned = 16u;
 #ifdef __vita__
     return memalign(16u, aligned);
 #elif defined(_WIN32)
@@ -44,7 +52,9 @@ static bool parse_entry(const VbakeShaderBank *bank, uint32_t idx, VbakeShaderVi
     uint32_t data_sz  = vbake_rd32(ent + 16);
     uint32_t eflags   = vbake_rd32(ent + 20);
 
-    if (name_off >= bank->size || (size_t)data_off + (size_t)data_sz > bank->size) {
+    if (name_off >= bank->size ||
+        (size_t)data_sz > bank->size ||
+        (size_t)data_off > bank->size - (size_t)data_sz) {
         return false;
     }
     /* Ensure NUL terminator exists inside blob */
@@ -72,7 +82,7 @@ VbakeShaderBank *vbake_sbank_open_mem(const void *data, size_t bytes, bool copy_
     uint32_t count   = vbake_rd32(raw + 8);
     uint32_t flags   = vbake_rd32(raw + 12);
     if (version != VBAKE_SBANK_VERSION) return NULL;
-    if (VBAKE_SBANK_HDR_SIZE + (size_t)count * VBAKE_SBANK_DIR_SIZE > bytes) return NULL;
+    if ((size_t)count > (bytes - VBAKE_SBANK_HDR_SIZE) / VBAKE_SBANK_DIR_SIZE) return NULL;
 
     VbakeShaderBank *bank = (VbakeShaderBank *)calloc(1, sizeof(VbakeShaderBank));
     if (!bank) return NULL;

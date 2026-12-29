@@ -34,7 +34,16 @@ target_compile_options(VitaBakeRT PRIVATE
 
 if(VITA)
     target_compile_options(VitaBakeRT PRIVATE -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard)
-    target_link_libraries(VitaBakeRT PUBLIC SceGxm_stub SceKernelDmacMgr_stub)
+    target_link_libraries(VitaBakeRT PUBLIC
+        SceGxm_stub
+        SceKernelDmacMgr_stub
+        SceIofilemgr_stub
+        SceSysmem_stub
+        SceLibKernel_stub
+    )
+elseif(NOT WIN32)
+    find_package(Threads REQUIRED)
+    target_link_libraries(VitaBakeRT PUBLIC Threads::Threads)
 endif()
 
 include(GNUInstallDirs)
@@ -92,7 +101,13 @@ install(FILES
 
 if(VITABAKE_BUILD_TESTS)
     enable_testing()
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
     add_executable(test_vitabake_host tests/test_vitabake_host.c)
     target_link_libraries(test_vitabake_host PRIVATE VitaBakeRT)
-    add_test(NAME test_vitabake_host COMMAND test_vitabake_host)
+    add_test(NAME test_vitabake_host
+        COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_host_tests.py"
+                "$<TARGET_FILE:test_vitabake_host>"
+                "${CMAKE_CURRENT_BINARY_DIR}/test_fixtures"
+    )
 endif()

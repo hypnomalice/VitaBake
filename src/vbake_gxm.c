@@ -103,7 +103,9 @@ static VbakeResult gpu_alloc_block(VbakeMemDomain domain, size_t size, const cha
         ? SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW
         : SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE;
     size_t align = (domain == VBAKE_MEM_CDRAM) ? VBAKE_CDRAM_ALIGN : VBAKE_LPDDR_ALIGN;
-    size_t alloc_sz = vbake_align_up(size > 0u ? size : 64u, align);
+    size_t req_sz = (size > 0u) ? size : 64u;
+    if (req_sz > SIZE_MAX - (align - 1u)) return VBAKE_ERR_OOM;
+    size_t alloc_sz = vbake_align_up(req_sz, align);
 
     SceUID uid = sceKernelAllocMemBlock(name, mtype, (int)alloc_sz, NULL);
     if (uid < 0) return VBAKE_ERR_OOM;
@@ -150,15 +152,25 @@ VbakeResult vbake_gxm_upload_texture_into(const VbakeTexBank *bank,
     if (mem_data) {
         copy_blob_to_gpu(mem_data, dst_gpu_ptr, entry->data_size, use_dma);
     } else if (use_dma) {
-        /* Stage through USER_RW buffer so sceIoPread avoids slow/uncached CDRAM writes */
-        uint8_t *stage = (uint8_t *)malloc(entry->data_size);
+        /* Stage in bounded 64 KiB chunks so sceIoPread avoids slow uncached CDRAM writes
+         * without allocating entry->data_size on heap. */
+        size_t stage_sz = (entry->data_size < VBAKE_STAGE_BYTES) ? entry->data_size : VBAKE_STAGE_BYTES;
+        uint8_t *stage = (uint8_t *)malloc(stage_sz ? stage_sz : 1u);
         if (!stage) return VBAKE_ERR_OOM;
-        VbakeResult r = vbake_tbank_read_data(bank, entry, stage, entry->data_size);
-        if (r != VBAKE_OK) {
-            free(stage);
-            return r;
+        uint32_t done = 0u;
+        uint8_t *dst_bytes = (uint8_t *)dst_gpu_ptr;
+        while (done < entry->data_size) {
+            uint32_t chunk = entry->data_size - done;
+            if (chunk > (uint32_t)stage_sz) chunk = (uint32_t)stage_sz;
+            VbakeResult r = vbake_tbank_read_range_internal(
+                bank, entry->data_offset + done, chunk, stage, stage_sz);
+            if (r != VBAKE_OK) {
+                free(stage);
+                return r;
+            }
+            copy_blob_to_gpu(stage, dst_bytes + done, chunk, true);
+            done += chunk;
         }
-        copy_blob_to_gpu(stage, dst_gpu_ptr, entry->data_size, true);
         free(stage);
     } else {
         VbakeResult r = vbake_tbank_read_data(bank, entry, dst_gpu_ptr, entry->data_size);

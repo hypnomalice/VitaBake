@@ -69,8 +69,20 @@ function(vitabake_add_shader_bank TARGET_NAME)
         list(APPEND _cmd -D "${_def}")
     endforeach()
 
+    set(_byproducts)
+    if(VB_HEADER)
+        list(APPEND _byproducts "${VB_HEADER}")
+    endif()
+    if(VB_AUDIT_MD)
+        list(APPEND _byproducts "${VB_AUDIT_MD}")
+    endif()
+    if(VB_AUDIT_JSON)
+        list(APPEND _byproducts "${VB_AUDIT_JSON}")
+    endif()
+
     add_custom_command(
         OUTPUT "${VB_OUTPUT}"
+        BYPRODUCTS ${_byproducts}
         COMMAND ${_cmd}
         DEPENDS ${VB_SOURCES} "${_VITABAKE_SCRIPT}"
         COMMENT "[VitaBake] Baking shader bank ${VB_OUTPUT}"
@@ -115,8 +127,14 @@ function(vitabake_add_texture_bank TARGET_NAME)
         list(APPEND _cmd --emit-header "${VB_HEADER}")
     endif()
 
+    set(_byproducts)
+    if(VB_HEADER)
+        list(APPEND _byproducts "${VB_HEADER}")
+    endif()
+
     add_custom_command(
         OUTPUT "${VB_OUTPUT}"
+        BYPRODUCTS ${_byproducts}
         COMMAND ${_cmd}
         DEPENDS ${VB_INPUTS} "${_VITABAKE_SCRIPT}"
         COMMENT "[VitaBake] Baking texture bank ${VB_OUTPUT}"

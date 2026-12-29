@@ -12,10 +12,15 @@
 #define VBAKE_SBANK_HDR_SIZE  16u
 #define VBAKE_SBANK_DIR_SIZE  24u
 
+/* Note: VitaBake's multi-texture bank uses magic "VGXT" (header v1 with directory table),
+ * distinct from VitaGXM's single-texture .vgxt binary format. */
 #define VBAKE_TBANK_MAGIC     "VGXT"
 #define VBAKE_TBANK_VERSION   1u
 #define VBAKE_TBANK_HDR_SIZE  32u
 #define VBAKE_TBANK_DIR_SIZE  48u
+
+VbakeResult vbake_tbank_read_range_internal(const VbakeTexBank *bank, uint32_t offset,
+                                            uint32_t size, void *dst, size_t dst_capacity);
 
 static inline uint16_t vbake_rd16(const uint8_t *p) {
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));

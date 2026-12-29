@@ -103,6 +103,40 @@ VbakeResult vbake_gxm_upload_texture_name(const VbakeTexBank *bank,
 /** Unmap and free GPU memory backing a VbakeGxmTexture (ensure GPU is idle first). */
 void vbake_gxm_destroy_texture(VbakeGxmTexture *tex);
 
+/**
+ * Contiguous GPU-resident texture bank backed by a SINGLE 256 KiB-aligned CDRAM
+ * (or 4 KiB-aligned LPDDR) memblock, eliminating per-texture 256 KiB CDRAM fragmentation.
+ */
+typedef struct {
+    SceUID          mem_uid;     /* Single backing SceKernelMemBlock UID (-1 if empty) */
+    void           *mem_ptr;     /* GPU-mapped base pointer */
+    size_t          mem_size;    /* Total aligned memblock size in bytes */
+    size_t          used_bytes;  /* Packed texture + palette bytes used inside memblock */
+    VbakeMemDomain  domain;
+    uint32_t        count;       /* Number of uploaded textures */
+    SceGxmTexture  *textures;    /* Array of `count` initialized SceGxmTexture descriptors */
+    uint64_t       *hashes;      /* Sorted 64-bit hashes matching bank directory for O(log N) lookup */
+} VbakeGxmBank;
+
+/**
+ * Upload an entire .vgxt texture bank into ONE contiguous 256 KiB-aligned CDRAM (or LPDDR)
+ * memblock with 64-byte alignment per texture/palette, streaming all payloads in a single bulk
+ * transfer/DMA and initializing all SceGxmTexture descriptors.
+ */
+VbakeResult vbake_gxm_upload_bank_contiguous(const VbakeTexBank *bank,
+                                             VbakeMemDomain domain,
+                                             bool use_dma,
+                                             VbakeGxmBank *out_bank);
+
+/** Look up an uploaded SceGxmTexture in a contiguous bank by 64-bit FNV-1a hash (O(log N)). */
+const SceGxmTexture *vbake_gxm_bank_find_hash(const VbakeGxmBank *gbank, uint64_t hash);
+
+/** Look up an uploaded SceGxmTexture in a contiguous bank by texture name (O(log N)). */
+const SceGxmTexture *vbake_gxm_bank_find_name(const VbakeGxmBank *gbank, const char *name);
+
+/** Unmap and release an entire contiguous texture bank in a single sceKernelFreeMemBlock(). */
+void vbake_gxm_free_bank_contiguous(VbakeGxmBank *gbank);
+
 #ifdef __cplusplus
 }
 #endif

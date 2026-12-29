@@ -147,6 +147,177 @@ def verify_vitabake_python(vb, work: Path) -> Path:
     return textures_vgxt
 
 
+def verify_vitabake_meshes_and_audit(vb, work: Path) -> None:
+    """Verify Wave 2A .vgxm Forsyth baking, quantization round-trip, and shader audit rules."""
+    import json
+    import math
+    import struct
+
+    # 1. Build a 12x12 subdivided grid .obj with vertex colors, UVs, and deliberately scrambled triangles
+    #    so post-transform FIFO cache locality starts poor and Forsyth 24-entry optimization improves ACMR.
+    mesh_dir = work / "mesh_src"
+    mesh_dir.mkdir(parents=True, exist_ok=True)
+    grid_n = 12
+    obj_lines = ["# Synthetic 12x12 grid mesh for Forsyth & quantization testing"]
+    for j in range(grid_n + 1):
+        for i in range(grid_n + 1):
+            x = (i / float(grid_n)) * 4.0 - 2.0
+            y = math.sin(x) * 0.5 + math.cos((j / float(grid_n)) * 3.0) * 0.25
+            z = (j / float(grid_n)) * 4.0 - 2.0
+            r = i / float(grid_n)
+            g = j / float(grid_n)
+            b = 0.5
+            obj_lines.append(f"v {x:.6f} {y:.6f} {z:.6f} {r:.4f} {g:.4f} {b:.4f}")
+            obj_lines.append(f"vt {i / float(grid_n):.6f} {j / float(grid_n):.6f}")
+            # Slightly tilted unit normal
+            nx, ny, nz = 0.2, 0.96, -0.195959
+            mag = math.sqrt(nx * nx + ny * ny + nz * nz)
+            obj_lines.append(f"vn {nx / mag:.6f} {ny / mag:.6f} {nz / mag:.6f}")
+
+    tris = []
+    stride = grid_n + 1
+    for j in range(grid_n):
+        for i in range(grid_n):
+            v00 = j * stride + i + 1
+            v10 = v00 + 1
+            v01 = (j + 1) * stride + i + 1
+            v11 = v01 + 1
+            tris.append((v00, v10, v11))
+            tris.append((v00, v11, v01))
+
+    # Deterministic strided permutation to destroy natural row-order locality
+    perm_step = 37
+    scrambled = [tris[(k * perm_step) % len(tris)] for k in range(len(tris))]
+    for a, b, c in scrambled:
+        obj_lines.append(f"f {a}/{a}/{a} {b}/{b}/{b} {c}/{c}/{c}")
+
+    grid_obj = mesh_dir / "terrain_grid.obj"
+    grid_obj.write_text("\n".join(obj_lines) + "\n", encoding="utf-8")
+
+    # Bake & check Forsyth 24-entry cache optimization
+    bm20 = vb.bake_single_mesh(grid_obj, "terrain_grid", layout="compact20", optimize_cache=True)
+    assert bm20.vertex_count == (grid_n + 1) * (grid_n + 1)
+    assert bm20.index_count == len(tris) * 3
+    assert bm20.vertex_stride == 20
+    assert bm20.acmr_before > 1.5, f"Expected scrambled ACMR > 1.5, got {bm20.acmr_before:.3f}"
+    assert bm20.acmr_after < bm20.acmr_before * 0.65, (
+        f"Forsyth 24-entry cache optimization did not sufficiently reduce ACMR: "
+        f"{bm20.acmr_before:.3f} -> {bm20.acmr_after:.3f}"
+    )
+    assert bm20.acmr_after < 1.0, f"Expected optimized grid ACMR < 1.0, got {bm20.acmr_after:.3f}"
+
+    # Verify exact triangle set preservation (same geometry before & after Forsyth + fetch reorder)
+    orig_pos, orig_nrm, orig_uv, orig_col, orig_idx = vb.parse_obj_mesh(grid_obj)
+    opt_idx_list = list(struct.unpack(f"<{bm20.index_count}H", bm20.index_data))
+    dq_pos, dq_nrm, dq_uv, dq_col = vb.dequantize_vertices(bm20.vertex_data, bm20.vertex_count, "compact20")
+
+    def tri_key_set(pos_arr, idx_arr):
+        s = set()
+        for t in range(0, len(idx_arr), 3):
+            tri_pts = tuple(
+                tuple(round(c, 2) for c in pos_arr[idx_arr[t + k]])
+                for k in range(3)
+            )
+            s.add(frozenset(tri_pts))
+        return s
+
+    assert tri_key_set(orig_pos, orig_idx) == tri_key_set(dq_pos, opt_idx_list), (
+        "Forsyth optimization altered triangle geometry set!"
+    )
+
+    # Verify quantization round-trip across all 3 compact layouts (compact16, compact20, compact24)
+    sample_pos = [(-1.5, 0.25, 3.75), (0.0, -2.0, 1.125)]
+    sample_nrm = [(0.0, 1.0, 0.0), (0.57735, -0.57735, 0.57735)]
+    sample_uv = [(0.25, 0.75), (1.0, 0.0)]
+    sample_col = [(1.0, 0.5, 0.25, 0.75), (0.0, 1.0, 0.0, 1.0)]
+
+    for layout, expected_stride, nrm_tol in (("compact16", 16, 0.02), ("compact20", 20, 0.001), ("compact24", 24, 0.001)):
+        raw_vb = vb.quantize_vertices(sample_pos, sample_nrm, sample_uv, sample_col, layout=layout)
+        assert len(raw_vb) == len(sample_pos) * expected_stride
+        rp, rn, ru, rc = vb.dequantize_vertices(raw_vb, len(sample_pos), layout=layout)
+        for i in range(len(sample_pos)):
+            for c in range(3):
+                assert abs(rp[i][c] - sample_pos[i][c]) < 0.01, f"{layout} pos mismatch"
+                assert abs(rn[i][c] - sample_nrm[i][c]) < nrm_tol, f"{layout} nrm mismatch"
+                assert abs(rc[i][c] - sample_col[i][c]) < 0.01, f"{layout} col mismatch"
+            for c in range(2):
+                assert abs(ru[i][c] - sample_uv[i][c]) < 0.01, f"{layout} uv mismatch"
+
+    # Verify AABB and bounding sphere enclose every vertex tightly
+    cx, cy, cz, rad = bm20.sphere
+    for px, py, pz in dq_pos:
+        assert bm20.aabb_min[0] - 0.01 <= px <= bm20.aabb_max[0] + 0.01
+        assert bm20.aabb_min[1] - 0.01 <= py <= bm20.aabb_max[1] + 0.01
+        assert bm20.aabb_min[2] - 0.01 <= pz <= bm20.aabb_max[2] + 0.01
+        dist = math.sqrt((px - cx) ** 2 + (py - cy) ** 2 + (pz - cz) ** 2)
+        assert dist <= rad + 0.02, f"Vertex outside bounding sphere: dist={dist} > r={rad}"
+
+    # Verify CLI `vitabake meshes` + 64B alignment + `vitabake inspect` + `--emit-header`
+    vgxm_out = work / "meshes.vgxm"
+    mesh_hdr = work / "mesh_ids.h"
+    assert vb.main(["meshes", str(grid_obj), "-o", str(vgxm_out), "--layout", "compact20", "--emit-header", str(mesh_hdr), "-v"]) == 0
+    assert vgxm_out.is_file() and mesh_hdr.is_file()
+    blob = vgxm_out.read_bytes()
+    magic, ver, cnt, _flags, dir_off, _str_off, data_off, _res = struct.unpack_from("<4sIIIIIII", blob, 0)
+    assert magic == b"VGXM" and ver == 1 and cnt == 1 and (data_off % 64 == 0)
+    ent = struct.unpack_from("<QIIIIIIIHBBHH3f3f4f3I", blob, dir_off)
+    vb_off, vb_sz, ib_off, ib_sz = ent[2], ent[3], ent[4], ent[5]
+    assert vb_off % 64 == 0 and ib_off % 64 == 0, f"Unaligned VGXM buffers: vb={vb_off}, ib={ib_off}"
+    assert vb_sz == bm20.vertex_count * 20 and ib_sz == bm20.index_count * 2
+    assert vb.main(["inspect", str(vgxm_out)]) == 0
+
+    # 2. Verify Wave 2A static .cg shader audit rules & --split-alphatest
+    audit_dir = work / "audit_cg"
+    audit_dir.mkdir(parents=True, exist_ok=True)
+    bad_f = audit_dir / "bad_uber_f.cg"
+    bad_f.write_text(
+        "float4 main(float2 v_uv : TEXCOORD0, uniform sampler2D u_tex : TEXUNIT0, uniform float4 u_alpha_ref) : COLOR {\n"
+        "    float4 c = tex2D(u_tex, v_uv);\n"
+        "    if (c.a < u_alpha_ref.x) { discard; }\n"
+        "    return c;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    good_f = audit_dir / "clean_opaque_f.cg"
+    good_f.write_text(
+        "/* zero discard, half4 ALU */\n"
+        "half4 main(float2 v_uv : TEXCOORD0, uniform sampler2D u_tex : TEXUNIT0, uniform half4 u_tint) : COLOR {\n"
+        "    return (half4)tex2D(u_tex, v_uv) * u_tint;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    cube_f = audit_dir / "bad_cube_f.cg"
+    cube_f.write_text(
+        "half4 main(half3 v_dir : TEXCOORD0, uniform samplerCUBE u_cube : TEXUNIT0) : COLOR {\n"
+        "    return (half4)texCUBE(u_cube, normalize(v_dir));\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    rep_bad = vb.audit_cg_source("bad_uber_f", bad_f.read_text(), vb.STAGE_FRAGMENT)
+    assert any("FP32 fragment ALU" in h for h in rep_bad.hints), f"Missing FP32 ALU hint: {rep_bad.hints}"
+    assert any("TBDR HSR killer" in h for h in rep_bad.hints), f"Missing TBDR HSR discard hint: {rep_bad.hints}"
+    assert rep_bad.severity_score >= 60
+
+    rep_good = vb.audit_cg_source("clean_opaque_f", good_f.read_text(), vb.STAGE_FRAGMENT)
+    assert not rep_good.hints and rep_good.severity_score == 0, f"Unexpected hints on clean shader: {rep_good.hints}"
+
+    rep_cube = vb.audit_cg_source("bad_cube_f", cube_f.read_text(), vb.STAGE_FRAGMENT)
+    assert any("texCUBE" in h for h in rep_cube.hints), f"Missing redundant texCUBE normalize hint: {rep_cube.hints}"
+
+    # Verify CLI `vitabake audit` on .cg directory works standalone without psp2shaderperf
+    audit_json = work / "cg_audit.json"
+    assert vb.main(["audit", str(audit_dir), "--json", str(audit_json)]) == 0
+    parsed = json.loads(audit_json.read_text(encoding="utf-8"))
+    assert len(parsed) == 3
+
+    # Verify --split-alphatest opaque variant generation
+    opaque_src = vb.generate_opaque_alphatest_variant(bad_f.read_text())
+    assert opaque_src is not None and "discard;" not in vb._strip_cg_comments(opaque_src)
+    assert vb.generate_opaque_alphatest_variant(good_f.read_text()) is None
+    print("verify_vitabake_meshes_and_audit: PASSED (Forsyth 24-entry, quantize 16/20/24B, VGXM 64B, Cg audit, split-alphatest)")
+
+
 def main() -> int:
     if len(sys.argv) < 3:
         print(f"Usage: {sys.argv[0]} <test_vitabake_host_exe|--python-only> <work_dir>", file=sys.stderr)
@@ -185,8 +356,9 @@ def main() -> int:
         bank_flags=vb.SBANK_FLAG_RAW_HASH,
     )
 
-    # 3. Textures + Python pipeline assertions
+    # 3. Textures + Meshes + Shader Audit Python pipeline assertions
     textures_vgxt = verify_vitabake_python(vb, work)
+    verify_vitabake_meshes_and_audit(vb, work)
 
     if exe_arg == "--python-only":
         print("run_host_tests.py (--python-only): ALL PYTHON CHECKS PASSED")

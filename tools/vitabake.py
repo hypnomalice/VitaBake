@@ -159,11 +159,9 @@ def discover_toolchain(tools_dir: Optional[str] = None) -> Toolchain:
     sdk_dir = os.environ.get("SCE_PSP2_SDK_DIR")
     if sdk_dir:
         dirs.append(Path(sdk_dir) / "host_tools" / "bin")
-    # Common local install locations (non-fatal if absent)
+    # Standard default install locations (non-fatal if absent; override via VITA_HOST_TOOLS / VITABAKE_TOOLS_DIR)
     for cand in (
-        Path(r"K:\SCE\PSP2_SDK_3.570\host_tools\bin"),
         Path(r"C:\Program Files (x86)\SCE\PSP2 SDKs\3.570\host_tools\bin"),
-        Path("/mnt/k/SCE/PSP2_SDK_3.570/host_tools/bin"),
     ):
         if cand.is_dir() and cand not in dirs:
             dirs.append(cand)
@@ -180,12 +178,9 @@ def discover_toolchain(tools_dir: Optional[str] = None) -> Toolchain:
     if va_env and Path(va_env).is_file():
         tc.vita_agent = Path(va_env)
     else:
-        for cand in (
-            Path.home() / ".cache" / "nier-vita" / "vita-agent-use-main" / "client" / "vita_agent.py",
-        ):
-            if cand.is_file():
-                tc.vita_agent = cand
-                break
+        va_which = shutil.which("vita_agent.py") or shutil.which("vita-agent")
+        if va_which:
+            tc.vita_agent = Path(va_which)
     return tc
 
 

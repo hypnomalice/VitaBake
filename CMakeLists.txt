@@ -110,4 +110,20 @@ if(VITABAKE_BUILD_TESTS)
                 "$<TARGET_FILE:test_vitabake_host>"
                 "${CMAKE_CURRENT_BINARY_DIR}/test_fixtures"
     )
+
+    add_executable(test_vgxb_writer
+        tests/test_vgxb_writer.c
+        vita_baker/vgxb_writer.c
+    )
+    target_include_directories(test_vgxb_writer PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/vita_baker"
+    )
+    target_compile_options(test_vgxb_writer PRIVATE -Wall -Wextra -Werror)
+    target_link_libraries(test_vgxb_writer PRIVATE VitaBakeRT)
+    add_test(NAME test_vgxb_writer
+        COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_vgxb_writer_test.py"
+                "$<TARGET_FILE:test_vgxb_writer>"
+                "${CMAKE_CURRENT_BINARY_DIR}/test_vgxb_writer_fixtures"
+    )
 endif()

@@ -1,0 +1,20 @@
+pkgname=vitabake
+pkgver=1.0.0
+pkgrel=1
+url="https://github.com/hypnomalice/VitaBake"
+source=("https://github.com/hypnomalice/VitaBake/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "VitaBake-${pkgver}"
+  cmake -B build \
+    -DCMAKE_TOOLCHAIN_FILE="${VITASDK}/share/vita.toolchain.cmake" \
+    -DCMAKE_INSTALL_PREFIX="${VITASDK}/arm-vita-eabi" \
+    -DCMAKE_BUILD_TYPE=Release
+  cmake --build build -j"$(nproc)"
+}
+
+package() {
+  cd "VitaBake-${pkgver}"
+  DESTDIR="${pkgdir}" cmake --install build
+}

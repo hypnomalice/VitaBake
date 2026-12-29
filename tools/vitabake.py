@@ -1,0 +1,1532 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""VitaBake — Clean-room offline shader compiler, SGX543 USSE auditor,
+and pre-swizzled texture pipeline for PlayStation Vita.
+
+Zero proprietary SDK code is embedded or shipped. Local host tools
+(psp2cgc, psp2shaderperf, psp2gxpstrip, psp2pvrt64, psp2gxt, PVRTexToolCLI,
+or vita-agent) are discovered at runtime as optional pluggable backends.
+
+Subcommands:
+  probe      Discover available host compiler/texture backends and Python deps
+  shaders    Compile .cg shaders -> strip -> USSE perf audit -> pack .vgxb bank
+  harvest    Ingest a VitaLens runtime shader-miss dump -> compile -> .vgxb bank
+  audit      Run SGX543 USSE cycle/register audit on .gxp files or a .vgxb bank
+  textures   Bake PNG/TGA/BMP/DDS textures into pre-swizzled .vgxt bank
+  inspect    Inspect and validate any .vgxb or .vgxt bank
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass, field, asdict
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+
+try:
+    from PIL import Image
+except ImportError:
+    Image = None  # type: ignore
+
+try:
+    import numpy as np
+except ImportError:
+    np = None  # type: ignore
+
+
+# =============================================================================
+# Constants & Binary Format Enums (must match include/vitabake/vitabake.h)
+# =============================================================================
+
+STAGE_UNKNOWN = 0
+STAGE_VERTEX = 1
+STAGE_FRAGMENT = 2
+
+SHADER_FLAG_STRIPPED = 0x04
+SBANK_FLAG_RAW_HASH = 0x01
+
+TEX_FMT_IDS: Dict[str, int] = {
+    "rgba8": 0,
+    "rgb565": 1,
+    "rgba4444": 2,
+    "rgba5551": 3,
+    "u8": 4,
+    "l8a8": 5,
+    "dxt1": 6,
+    "dxt3": 7,
+    "dxt5": 8,
+    "pvrt2": 9,
+    "pvrt4": 10,
+    "pvrtii2": 11,
+    "pvrtii4": 12,
+    "p4": 13,
+    "p8": 14,
+}
+TEX_FMT_NAMES: Dict[int, str] = {v: k.upper() for k, v in TEX_FMT_IDS.items()}
+
+TEX_FLAG_SWIZZLED = 0x01
+TEX_FLAG_SRGB = 0x02
+TEX_FLAG_HAS_ALPHA = 0x04
+TEX_FLAG_NPOT = 0x08
+
+PVRT_TOOL_FMT_ARG: Dict[str, str] = {
+    "pvrt2": "SCE_GXM_TEXTURE_FORMAT_PVRT2BPP_ABGR",
+    "pvrt4": "SCE_GXM_TEXTURE_FORMAT_PVRT4BPP_ABGR",
+    "pvrtii2": "SCE_GXM_TEXTURE_FORMAT_PVRTII2BPP_ABGR",
+    "pvrtii4": "SCE_GXM_TEXTURE_FORMAT_PVRTII4BPP_ABGR",
+}
+
+
+def fnv1a64_bytes(data: bytes) -> int:
+    h = 0xCBF29CE484222325
+    for b in data:
+        h ^= b
+        h = (h * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def fnv1a64(text: str) -> int:
+    return fnv1a64_bytes(text.encode("utf-8"))
+
+
+def align_up(n: int, a: int) -> int:
+    return (n + (a - 1)) & ~(a - 1)
+
+
+def is_pow2(v: int) -> bool:
+    return v > 0 and (v & (v - 1)) == 0
+
+
+def next_pow2(v: int) -> int:
+    if v <= 1:
+        return 1
+    return 1 << (v - 1).bit_length()
+
+
+def sanitize_c_ident(name: str) -> str:
+    s = re.sub(r"[^A-Za-z0-9_]", "_", name)
+    if not s or s[0].isdigit():
+        s = "_" + s
+    return s.upper()
+
+
+# =============================================================================
+# Pluggable Backend Tool Discovery (zero proprietary code embedded)
+# =============================================================================
+
+@dataclass
+class Toolchain:
+    psp2cgc: Optional[Path] = None
+    psp2shaderperf: Optional[Path] = None
+    psp2gxpstrip: Optional[Path] = None
+    psp2pvrt: Optional[Path] = None
+    psp2gxt: Optional[Path] = None
+    pvrtextool: Optional[Path] = None
+    vita_agent: Optional[Path] = None
+
+
+def _find_exe(names: Sequence[str], extra_dirs: Sequence[Path]) -> Optional[Path]:
+    for d in extra_dirs:
+        if not d or not d.is_dir():
+            continue
+        for n in names:
+            p = d / n
+            if p.is_file():
+                return p
+    for n in names:
+        hit = shutil.which(n)
+        if hit:
+            return Path(hit)
+    return None
+
+
+def discover_toolchain(tools_dir: Optional[str] = None) -> Toolchain:
+    dirs: List[Path] = []
+    if tools_dir:
+        dirs.append(Path(tools_dir))
+    for env_key in ("VITA_HOST_TOOLS", "VITABAKE_TOOLS_DIR"):
+        val = os.environ.get(env_key)
+        if val:
+            dirs.append(Path(val))
+    sdk_dir = os.environ.get("SCE_PSP2_SDK_DIR")
+    if sdk_dir:
+        dirs.append(Path(sdk_dir) / "host_tools" / "bin")
+    # Common local install locations (non-fatal if absent)
+    for cand in (
+        Path(r"K:\SCE\PSP2_SDK_3.570\host_tools\bin"),
+        Path(r"C:\Program Files (x86)\SCE\PSP2 SDKs\3.570\host_tools\bin"),
+        Path("/mnt/k/SCE/PSP2_SDK_3.570/host_tools/bin"),
+    ):
+        if cand.is_dir() and cand not in dirs:
+            dirs.append(cand)
+
+    tc = Toolchain()
+    tc.psp2cgc = _find_exe(["psp2cgc.exe", "psp2cgc"], dirs)
+    tc.psp2shaderperf = _find_exe(["psp2shaderperf.exe", "psp2shaderperf"], dirs)
+    tc.psp2gxpstrip = _find_exe(["psp2gxpstrip.exe", "psp2gxpstrip"], dirs)
+    tc.psp2pvrt = _find_exe(["psp2pvrt64.exe", "psp2pvrt.exe", "psp2pvrt64", "psp2pvrt"], dirs)
+    tc.psp2gxt = _find_exe(["psp2gxt.exe", "psp2gxt"], dirs)
+    tc.pvrtextool = _find_exe(["PVRTexToolCLI.exe", "PVRTexToolCLI"], dirs)
+
+    va_env = os.environ.get("VITA_AGENT_CLIENT")
+    if va_env and Path(va_env).is_file():
+        tc.vita_agent = Path(va_env)
+    else:
+        for cand in (
+            Path.home() / ".cache" / "nier-vita" / "vita-agent-use-main" / "client" / "vita_agent.py",
+        ):
+            if cand.is_file():
+                tc.vita_agent = cand
+                break
+    return tc
+
+
+# =============================================================================
+# Shader Stage Detection, Compilation, Stripping & SGX543 USSE Audit
+# =============================================================================
+
+@dataclass
+class ShaderPerfReport:
+    name: str
+    stage: str
+    gxp_bytes: int
+    cycles: int = -1
+    exec_mode: str = "unknown"
+    pa_regs: int = 0
+    temp_regs: int = 0
+    sa_regs: int = 0
+    tex_non_dep: int = 0
+    tex_dep_uncond: int = 0
+    tex_dep_cond: int = 0
+    alu_ops: int = 0
+    mem_ops: int = 0
+    tex_ops: int = 0
+    fp_ops: int = 0
+    int_ops: int = 0
+    pack_ops: int = 0
+    mov_ops: int = 0
+    nop_ops: int = 0
+    compiler_warnings: List[str] = field(default_factory=list)
+    hints: List[str] = field(default_factory=list)
+    severity_score: int = 0
+
+
+def detect_shader_stage(path: Path, source_text: str) -> int:
+    lower = path.name.lower()
+    stem = path.stem.lower()
+    if any(lower.endswith(s) for s in (".vert.cg", ".vp.cg", ".vs.cg", ".v.cg", ".vcg")):
+        return STAGE_VERTEX
+    if any(lower.endswith(s) for s in (".frag.cg", ".fp.cg", ".fs.cg", ".f.cg", ".fcg")):
+        return STAGE_FRAGMENT
+    if stem.endswith(("_v", "_vp", "_vs", "_vert", "_vertex")) or stem.startswith(("v_", "vp_", "vs_")):
+        return STAGE_VERTEX
+    if stem.endswith(("_f", "_fp", "_fs", "_frag", "_fragment")) or stem.startswith(("f_", "fp_", "fs_")):
+        return STAGE_FRAGMENT
+    # Fallback heuristics on Cg entry semantics
+    has_pos_out = bool(re.search(r"\bout\b[^;)]*:\s*POSITION\b", source_text))
+    has_color_ret = bool(re.search(r"\)\s*:\s*COLOR\d?\b", source_text) or
+                         re.search(r"\bout\b[^;)]*:\s*COLOR\d?\b", source_text))
+    if has_pos_out and not has_color_ret:
+        return STAGE_VERTEX
+    if has_color_ret and not has_pos_out:
+        return STAGE_FRAGMENT
+    if "tex2D" in source_text or "discard" in source_text:
+        return STAGE_FRAGMENT
+    return STAGE_VERTEX
+
+
+def parse_shaderperf_output(name: str, stage_str: str, gxp_bytes: int, text: str) -> ShaderPerfReport:
+    rep = ShaderPerfReport(name=name, stage=stage_str, gxp_bytes=gxp_bytes)
+
+    m = re.search(r"Total estimated cost:\s*(\d+)\s*cycles?,\s*(.+)", text)
+    if m:
+        rep.cycles = int(m.group(1))
+        rep.exec_mode = m.group(2).strip()
+
+    m = re.search(r"Register count:\s*(\d+)\s*PAs?,\s*(\d+)\s*temps?,\s*(\d+)\s*SAs?", text)
+    if m:
+        rep.pa_regs = int(m.group(1))
+        rep.temp_regs = int(m.group(2))
+        rep.sa_regs = int(m.group(3))
+
+    m = re.search(
+        r"Texture reads:\s*(\d+)\s*non-dependent,\s*dependent:\s*(\d+)\s*unconditional,\s*(\d+)\s*conditional",
+        text,
+    )
+    if m:
+        rep.tex_non_dep = int(m.group(1))
+        rep.tex_dep_uncond = int(m.group(2))
+        rep.tex_dep_cond = int(m.group(3))
+
+    stat_map = {
+        "Number of alu ops": "alu_ops",
+        "Number of mem ops": "mem_ops",
+        "Number of tex ops": "tex_ops",
+        "Number of floating point ops": "fp_ops",
+        "Number of integer ops": "int_ops",
+        "Number of pack ops": "pack_ops",
+        "Number of mov ops": "mov_ops",
+        "Number of nop ops": "nop_ops",
+    }
+    for label, attr in stat_map.items():
+        sm = re.search(rf"{re.escape(label)}:\s*(\d+)", text)
+        if sm:
+            setattr(rep, attr, int(sm.group(1)))
+
+    # Extract "High level analysis:" block
+    hla = re.search(r"High level analysis:\s*\r?\n(.*?)(?:\r?\n\s*\r?\n|\* Please refer)", text, re.S)
+    if hla:
+        for line in hla.group(1).splitlines():
+            line = line.strip()
+            if line and line.lower() != "no warnings.":
+                rep.compiler_warnings.append(line)
+
+    # Compute SGX543 USSE actionable hints & severity score
+    score = max(0, rep.cycles)
+    if "per-instance" in rep.exec_mode.lower():
+        score += 40 + rep.cycles  # 2x-4x throughput drop vs parallel mode
+        rep.hints.append("CRITICAL: per-instance mode (loses SGX543 parallel SIMD pipe; reduce dynamic branches/discard or split uber-shader)")
+    if rep.tex_dep_uncond > 0 or rep.tex_dep_cond > 0:
+        dep_total = rep.tex_dep_uncond + rep.tex_dep_cond
+        score += dep_total * 20
+        rep.hints.append(f"Dependent texture reads ({dep_total}): hoist UV transforms to vertex shader so SGX543 pre-fetches textures before pixel execution")
+    if rep.temp_regs >= 8:
+        score += (rep.temp_regs - 7) * 8
+        rep.hints.append(f"High temp register pressure ({rep.temp_regs} temps): reduces USSE occupancy; use half/fixed types or simplify live ranges")
+    if rep.cycles >= 40 and stage_str == "frag":
+        rep.hints.append(f"Heavy fragment shader ({rep.cycles} cycles): consider half/fixed math, LUT textures, or moving per-vertex terms to VS")
+    if rep.nop_ops >= 4:
+        score += rep.nop_ops * 2
+        rep.hints.append(f"Pipeline stalls ({rep.nop_ops} NOPs): reschedule dependent instructions or enable -fastprecision")
+    if rep.sa_regs >= 48:
+        rep.hints.append(f"Large SA constant footprint ({rep.sa_regs} SAs): check literal/UBO bloat")
+    if rep.compiler_warnings:
+        score += len(rep.compiler_warnings) * 10
+    rep.severity_score = score
+    return rep
+
+
+def run_shaderperf(tc: Toolchain, gxp_path: Path, name: str, stage_str: str) -> Optional[ShaderPerfReport]:
+    if not tc.psp2shaderperf:
+        return None
+    proc = subprocess.run(
+        [str(tc.psp2shaderperf), "-stats", "-symbols", str(gxp_path)],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return None
+    return parse_shaderperf_output(name, stage_str, gxp_path.stat().st_size, proc.stdout)
+
+
+def compile_cg_psp2cgc(
+    tc: Toolchain,
+    src_path: Path,
+    out_gxp: Path,
+    stage: int,
+    opt_level: int = 4,
+    fast_precision: bool = False,
+    entry: str = "main",
+    include_dirs: Sequence[str] = (),
+    defines: Sequence[str] = (),
+    strip: bool = True,
+) -> Tuple[bytes, List[str]]:
+    if not tc.psp2cgc:
+        raise RuntimeError(
+            "psp2cgc not found. Pass --tools-dir <path>, set VITA_HOST_TOOLS, or use --backend vita-agent."
+        )
+    profile = "sce_vp_psp2" if stage == STAGE_VERTEX else "sce_fp_psp2"
+    cmd = [
+        str(tc.psp2cgc),
+        "-profile", profile,
+        f"-O{opt_level}",
+        "-Wperf",
+        "-nocolor",
+        "-entry", entry,
+        "-o", str(out_gxp),
+    ]
+    if fast_precision:
+        cmd.append("-fastprecision")
+    for inc in include_dirs:
+        cmd.append(f"-I{inc}")
+    for d in defines:
+        cmd.append(f"-D{d}")
+    cmd.append(str(src_path))
+
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    diag = [ln.strip() for ln in (proc.stdout + "\n" + proc.stderr).splitlines() if ln.strip()]
+    if proc.returncode != 0 or not out_gxp.is_file():
+        raise RuntimeError(f"psp2cgc failed on {src_path.name} ({profile}):\n" + "\n".join(diag))
+
+    if strip and tc.psp2gxpstrip:
+        stripped = out_gxp.with_suffix(".stripped.gxp")
+        sp = subprocess.run([str(tc.psp2gxpstrip), "-o", str(stripped), str(out_gxp)], capture_output=True, text=True)
+        if sp.returncode == 0 and stripped.is_file():
+            data = stripped.read_bytes()
+            stripped.unlink(missing_ok=True)
+            return data, diag
+
+    return out_gxp.read_bytes(), diag
+
+
+def pack_vgxb(
+    entries: List[Tuple[int, str, bytes, int]],
+    out_path: Path,
+    bank_flags: int = 0,
+) -> None:
+    """Pack compiled .gxp shaders into a VitaGXM-compatible VGXB v1 bank.
+
+    Each entry is (hash64, name, gxp_bytes, entry_flags).
+    """
+    seen: Dict[int, str] = {}
+    for h, name, _, _ in entries:
+        if h in seen:
+            raise ValueError(f"Shader hash collision/duplicate 0x{h:016x}: {name} vs {seen[h]}")
+        seen[h] = name
+
+    entries_sorted = sorted(entries, key=lambda e: e[0])
+    header_size = 16
+    dir_size = len(entries_sorted) * 24
+    str_base = header_size + dir_size
+
+    str_blob = bytearray()
+    name_offsets: List[int] = []
+    for _, name, _, _ in entries_sorted:
+        name_offsets.append(str_base + len(str_blob))
+        str_blob.extend(name.encode("utf-8") + b"\x00")
+
+    payload_base = align_up(str_base + len(str_blob), 16)
+    str_pad = payload_base - (str_base + len(str_blob))
+
+    payload_blob = bytearray()
+    data_offsets: List[int] = []
+    for _, _, data, _ in entries_sorted:
+        data_offsets.append(payload_base + len(payload_blob))
+        payload_blob.extend(data)
+        pad = align_up(len(payload_blob), 16) - len(payload_blob)
+        if pad:
+            payload_blob.extend(b"\x00" * pad)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("wb") as f:
+        f.write(struct.pack("<4sIII", b"VGXB", 1, len(entries_sorted), bank_flags))
+        for (h, _, data, eflags), noff, doff in zip(entries_sorted, name_offsets, data_offsets):
+            f.write(struct.pack("<QIIII", h, noff, doff, len(data), eflags))
+        f.write(str_blob)
+        if str_pad:
+            f.write(b"\x00" * str_pad)
+        f.write(payload_blob)
+
+
+def emit_shader_header(entries: Sequence[Tuple[int, str, bytes, int]], header_path: Path, prefix: str = "VBAKE_SH") -> None:
+    guard = sanitize_c_ident(header_path.name)
+    lines = [
+        "/* Auto-generated by VitaBake — do not edit by hand */",
+        f"#ifndef {guard}",
+        f"#define {guard}",
+        "#include <stdint.h>",
+        "",
+    ]
+    for h, name, _, _ in sorted(entries, key=lambda e: e[1]):
+        cid = sanitize_c_ident(name)
+        lines.append(f'#define {prefix}_NAME_{cid} "{name}"')
+        lines.append(f"#define {prefix}_HASH_{cid} 0x{h:016X}ULL")
+    lines.append("")
+    lines.append(f"#endif /* {guard} */")
+    header_path.parent.mkdir(parents=True, exist_ok=True)
+    header_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def write_audit_reports(
+    reports: Sequence[ShaderPerfReport],
+    md_path: Optional[Path] = None,
+    json_path: Optional[Path] = None,
+) -> None:
+    ranked = sorted(reports, key=lambda r: (-r.severity_score, -r.cycles, r.name))
+    if not ranked:
+        return
+
+    print("\n=== SGX543 USSE Shader Performance Audit (Worst First) ===")
+    print(f"{'Shader':<30} {'Stg':<4} {'Cyc':>4} {'Mode':<12} {'PA/T/SA':<11} {'DepTex':>6} {'Size':>6}  Notes")
+    print("-" * 100)
+    for r in ranked:
+        dep = r.tex_dep_uncond + r.tex_dep_cond
+        mode_short = "PER-INST!" if "per-instance" in r.exec_mode.lower() else ("parallel" if "parallel" in r.exec_mode.lower() else r.exec_mode[:10])
+        note = r.hints[0] if r.hints else "OK"
+        if len(note) > 42:
+            note = note[:39] + "..."
+        print(f"{r.name[:30]:<30} {r.stage:<4} {r.cycles:>4} {mode_short:<12} {r.pa_regs:>2}/{r.temp_regs:>2}/{r.sa_regs:<3}  {dep:>6} {r.gxp_bytes:>6}  {note}")
+
+    if md_path:
+        md = [
+            "# VitaBake SGX543 USSE Shader Performance Audit",
+            "",
+            f"Audited **{len(ranked)}** compiled `.gxp` shader(s).",
+            "",
+            "| Shader | Stage | Cycles | Mode | PA / Temp / SA | Tex (NonDep / Dep) | ALU / FP / NOP | Bytes | Severity |",
+            "|---|---|---:|---|---|---|---|---:|---:|",
+        ]
+        for r in ranked:
+            dep = r.tex_dep_uncond + r.tex_dep_cond
+            md.append(
+                f"| `{r.name}` | `{r.stage}` | {r.cycles} | {r.exec_mode} | "
+                f"{r.pa_regs} / {r.temp_regs} / {r.sa_regs} | {r.tex_non_dep} / {dep} | "
+                f"{r.alu_ops} / {r.fp_ops} / {r.nop_ops} | {r.gxp_bytes} | {r.severity_score} |"
+            )
+        flagged = [r for r in ranked if r.hints or r.compiler_warnings]
+        if flagged:
+            md.extend(["", "## Actionable SGX543 Optimization Findings", ""])
+            for r in flagged:
+                md.append(f"### `{r.name}` ({r.stage}, {r.cycles} cycles, {r.exec_mode})")
+                for h in r.hints:
+                    md.append(f"- {h}")
+                for w in r.compiler_warnings:
+                    md.append(f"- Compiler: {w}")
+                md.append("")
+        md_path.parent.mkdir(parents=True, exist_ok=True)
+        md_path.write_text("\n".join(md) + "\n", encoding="utf-8")
+
+    if json_path:
+        json_path.parent.mkdir(parents=True, exist_ok=True)
+        json_path.write_text(json.dumps([asdict(r) for r in ranked], indent=2) + "\n", encoding="utf-8")
+
+
+# =============================================================================
+# Hardware-Exact SGX543 Morton Swizzling & Clean-Room Texture Encoders
+# =============================================================================
+
+def _morton_spread_scalar(v: int) -> int:
+    v &= 0xFFFF
+    v = (v | (v << 8)) & 0x00FF00FF
+    v = (v | (v << 4)) & 0x0F0F0F0F
+    v = (v | (v << 2)) & 0x33333333
+    v = (v | (v << 1)) & 0x55555555
+    return v
+
+
+def _sgx_swizzle_indices_np(w: int, h: int, pw: int, ph: int):
+    """Return flattened SGX543 Morton destination indices for every (y, x) in [0..h)x[0..w)."""
+    min_dim = min(pw, ph)
+    min_bits = (min_dim - 1).bit_length()
+    low_mask = min_dim - 1
+    high_shift = min_bits * 2
+
+    def spread(arr):
+        a = arr.astype(np.uint32) & 0xFFFF
+        a = (a | (a << 8)) & 0x00FF00FF
+        a = (a | (a << 4)) & 0x0F0F0F0F
+        a = (a | (a << 2)) & 0x33333333
+        a = (a | (a << 1)) & 0x55555555
+        return a
+
+    ys = np.arange(h, dtype=np.uint32)
+    xs = np.arange(w, dtype=np.uint32)
+    sy = spread(ys & low_mask)
+    if pw < ph:
+        sy = sy | ((ys >> min_bits) << high_shift)
+    sx = spread(xs & low_mask) << 1
+    if pw > ph:
+        sx = sx | ((xs >> min_bits) << high_shift)
+    return (sy[:, None] | sx[None, :]).ravel()
+
+
+def swizzle_to_sgx(src_bytes: bytes, w: int, h: int, elem_size: int) -> bytes:
+    """Swizzle a linear (w x h) array of `elem_size`-byte elements into SGX543 Morton layout.
+
+    Verified byte-for-byte against psp2gxt: Y occupies even bits, X occupies odd bits
+    up to min(pw, ph); upper bits of the larger dimension concatenate linearly above.
+    """
+    pw = next_pow2(w)
+    ph = next_pow2(h)
+    if np is not None:
+        src = np.frombuffer(src_bytes, dtype=np.uint8).reshape(w * h, elem_size)
+        dst = np.zeros((pw * ph, elem_size), dtype=np.uint8)
+        idx = _sgx_swizzle_indices_np(w, h, pw, ph)
+        dst[idx] = src
+        return dst.tobytes()
+
+    min_dim = min(pw, ph)
+    min_bits = (min_dim - 1).bit_length()
+    low_mask = min_dim - 1
+    high_shift = min_bits * 2
+    dst = bytearray(pw * ph * elem_size)
+    for y in range(h):
+        sy = _morton_spread_scalar(y & low_mask) | (((y >> min_bits) << high_shift) if pw < ph else 0)
+        row_off = y * w * elem_size
+        for x in range(w):
+            sx = (_morton_spread_scalar(x & low_mask) << 1) | (((x >> min_bits) << high_shift) if pw > ph else 0)
+            di = (sy | sx) * elem_size
+            si = row_off + x * elem_size
+            dst[di:di + elem_size] = src_bytes[si:si + elem_size]
+    return bytes(dst)
+
+
+def swizzle_p4_to_sgx(indices_u8: bytes, w: int, h: int) -> bytes:
+    """Swizzle 1-byte-per-pixel 4-bit indices [0..15] into packed SGX543 Morton P4 (low nibble = even idx)."""
+    pw = next_pow2(w)
+    ph = next_pow2(h)
+    total_px = pw * ph
+    if np is not None:
+        src = np.frombuffer(indices_u8, dtype=np.uint8) & 0x0F
+        twid = np.zeros(total_px, dtype=np.uint8)
+        twid[_sgx_swizzle_indices_np(w, h, pw, ph)] = src
+        if total_px & 1:
+            twid = np.concatenate([twid, np.zeros(1, dtype=np.uint8)])
+        packed = (twid[0::2] | (twid[1::2] << 4)).astype(np.uint8)
+        return packed.tobytes()
+
+    twid = bytearray(total_px + (total_px & 1))
+    min_dim = min(pw, ph)
+    min_bits = (min_dim - 1).bit_length()
+    low_mask = min_dim - 1
+    high_shift = min_bits * 2
+    for y in range(h):
+        sy = _morton_spread_scalar(y & low_mask) | (((y >> min_bits) << high_shift) if pw < ph else 0)
+        for x in range(w):
+            sx = (_morton_spread_scalar(x & low_mask) << 1) | (((x >> min_bits) << high_shift) if pw > ph else 0)
+            twid[sy | sx] = indices_u8[y * w + x] & 0x0F
+    out = bytearray(len(twid) // 2)
+    for i in range(len(out)):
+        out[i] = twid[2 * i] | (twid[2 * i + 1] << 4)
+    return bytes(out)
+
+
+def encode_dxt1_rgba(rgba_bytes: bytes, w: int, h: int) -> bytes:
+    """Clean-room fast BC1/DXT1 encoder (4x4 blocks -> 8 bytes/block, linear block order)."""
+    if np is None:
+        raise RuntimeError("DXT1 encoding from PNG/TGA requires numpy (or provide a pre-compressed .dds).")
+    arr = np.frombuffer(rgba_bytes, dtype=np.uint8).reshape(h, w, 4)
+    bw = (w + 3) // 4
+    bh = (h + 3) // 4
+    pad_w = bw * 4
+    pad_h = bh * 4
+    if pad_w != w or pad_h != h:
+        padded = np.zeros((pad_h, pad_w, 4), dtype=np.uint8)
+        padded[:h, :w] = arr
+        if pad_w > w:
+            padded[:h, w:] = arr[:, w - 1:w]
+        if pad_h > h:
+            padded[h:, :] = padded[h - 1:h, :]
+        arr = padded
+
+    # Reshape into (N_blocks, 16, 4)
+    blocks = arr.reshape(bh, 4, bw, 4, 4).transpose(0, 2, 1, 3, 4).reshape(-1, 16, 4)
+    rgb = blocks[:, :, :3].astype(np.float32)
+    alpha = blocks[:, :, 3]
+    has_punch = (alpha < 128).any(axis=1)
+
+    # Bounding-box endpoints (fast & crisp for game textures)
+    cmin = rgb.min(axis=1)
+    cmax = rgb.max(axis=1)
+    # Inset slightly to reduce quantization error
+    inset = (cmax - cmin) * (1.0 / 16.0)
+    cmin = np.clip(cmin + inset, 0, 255)
+    cmax = np.clip(cmax - inset, 0, 255)
+
+    def to_rgb565(c):
+        r = np.clip(np.round(c[:, 0] * (31.0 / 255.0)), 0, 31).astype(np.uint16)
+        g = np.clip(np.round(c[:, 1] * (63.0 / 255.0)), 0, 63).astype(np.uint16)
+        b = np.clip(np.round(c[:, 2] * (31.0 / 255.0)), 0, 31).astype(np.uint16)
+        return (r << 11) | (g << 5) | b
+
+    def from_rgb565(v):
+        r = ((v >> 11) & 31).astype(np.float32) * (255.0 / 31.0)
+        g = ((v >> 5) & 63).astype(np.float32) * (255.0 / 63.0)
+        b = (v & 31).astype(np.float32) * (255.0 / 31.0)
+        return np.stack([r, g, b], axis=-1)
+
+    c0 = to_rgb565(cmax)
+    c1 = to_rgb565(cmin)
+
+    # Opaque blocks require c0 > c1 (4-color mode); punch-through alpha requires c0 <= c1
+    swap_opaque = (~has_punch) & (c0 < c1)
+    c0_new = np.where(swap_opaque, c1, c0)
+    c1_new = np.where(swap_opaque, c0, c1)
+    c0, c1 = c0_new, c1_new
+
+    swap_punch = has_punch & (c0 > c1)
+    c0_new = np.where(swap_punch, c1, c0)
+    c1_new = np.where(swap_punch, c0, c1)
+    c0, c1 = c0_new, c1_new
+
+    p0 = from_rgb565(c0)
+    p1 = from_rgb565(c1)
+    # Build 4-entry palette per block
+    p2 = np.where(has_punch[:, None], 0.5 * (p0 + p1), (2.0 * p0 + p1) / 3.0)
+    p3 = np.where(has_punch[:, None], np.zeros_like(p0), (p0 + 2.0 * p1) / 3.0)
+    pal = np.stack([p0, p1, p2, p3], axis=1)  # (N, 4, 3)
+
+    # Distance from each of 16 pixels to 4 palette entries
+    diff = rgb[:, :, None, :] - pal[:, None, :, :]  # (N, 16, 4, 3)
+    dist = (diff * diff).sum(axis=-1)               # (N, 16, 4)
+    # For punch-through blocks, forbid index 3 for opaque pixels and force index 3 for transparent pixels
+    dist = np.where(has_punch[:, None, None] & (np.arange(4)[None, None, :] == 3), 1e12, dist)
+    idx = dist.argmin(axis=-1).astype(np.uint32)    # (N, 16)
+    idx = np.where(has_punch[:, None] & (alpha < 128), np.uint32(3), idx)
+
+    # Pack 16 x 2-bit indices into uint32
+    shifts = (np.arange(16, dtype=np.uint32) * 2)[None, :]
+    bits = (idx << shifts).sum(axis=1, dtype=np.uint32)
+
+    out = np.empty((len(blocks),), dtype=[("c0", "<u2"), ("c1", "<u2"), ("bits", "<u4")])
+    out["c0"] = c0
+    out["c1"] = c1
+    out["bits"] = bits
+    return out.tobytes()
+
+
+def convert_uncompressed_pixels(rgba_bytes: bytes, fmt: str) -> Tuple[bytes, int]:
+    """Convert RGBA8 bytes to target uncompressed format and return (bytes, elem_size)."""
+    if fmt == "rgba8":
+        return rgba_bytes, 4
+    if np is None:
+        raise RuntimeError(f"Format '{fmt}' conversion requires numpy.")
+    px = np.frombuffer(rgba_bytes, dtype=np.uint8).reshape(-1, 4)
+    r, g, b, a = px[:, 0], px[:, 1], px[:, 2], px[:, 3]
+    if fmt == "rgb565":
+        v = ((r.astype(np.uint16) >> 3) << 11) | ((g.astype(np.uint16) >> 2) << 5) | (b.astype(np.uint16) >> 3)
+        return v.astype("<u2").tobytes(), 2
+    if fmt == "rgba4444":
+        # SCE_GXM_TEXTURE_FORMAT_U4U4U4U4_ABGR: A in top nibble, R in low nibble
+        v = ((a.astype(np.uint16) >> 4) << 12) | ((b.astype(np.uint16) >> 4) << 8) | \
+            ((g.astype(np.uint16) >> 4) << 4) | (r.astype(np.uint16) >> 4)
+        return v.astype("<u2").tobytes(), 2
+    if fmt == "rgba5551":
+        # SCE_GXM_TEXTURE_FORMAT_U1U5U5U5_ABGR: A in bit 15, B in 14..10, G in 9..5, R in 4..0
+        v = ((a.astype(np.uint16) >> 7) << 15) | ((b.astype(np.uint16) >> 3) << 10) | \
+            ((g.astype(np.uint16) >> 3) << 5) | (r.astype(np.uint16) >> 3)
+        return v.astype("<u2").tobytes(), 2
+    if fmt == "u8":
+        lum = ((r.astype(np.uint16) * 77 + g.astype(np.uint16) * 150 + b.astype(np.uint16) * 29) >> 8).astype(np.uint8)
+        return lum.tobytes(), 1
+    if fmt == "l8a8":
+        lum = ((r.astype(np.uint16) * 77 + g.astype(np.uint16) * 150 + b.astype(np.uint16) * 29) >> 8).astype(np.uint8)
+        out = np.empty((len(lum), 2), dtype=np.uint8)
+        out[:, 0] = lum
+        out[:, 1] = a
+        return out.tobytes(), 2
+    raise ValueError(f"Unsupported uncompressed format: {fmt}")
+
+
+def parse_dds_dxt(dds_bytes: bytes) -> Tuple[str, int, int, List[Tuple[int, int, bytes]]]:
+    """Parse a DXT1/DXT3/DXT5 DDS file into (fmt_name, w, h, [(lw, lh, block_bytes), ...])."""
+    if len(dds_bytes) < 128 or dds_bytes[:4] != b"DDS ":
+        raise ValueError("Not a valid DDS file")
+    _, _flags, h, w, _pitch, _depth, mip_count = struct.unpack_from("<7I", dds_bytes, 4)
+    fourcc = dds_bytes[84:88]
+    if fourcc == b"DXT1":
+        fmt, blk = "dxt1", 8
+    elif fourcc == b"DXT3":
+        fmt, blk = "dxt3", 16
+    elif fourcc == b"DXT5":
+        fmt, blk = "dxt5", 16
+    else:
+        raise ValueError(f"Unsupported DDS FourCC: {fourcc!r}")
+
+    mips = max(1, mip_count)
+    off = 128
+    levels: List[Tuple[int, int, bytes]] = []
+    lw, lh = w, h
+    for _ in range(mips):
+        sz = max(1, (lw + 3) // 4) * max(1, (lh + 3) // 4) * blk
+        if off + sz > len(dds_bytes):
+            break
+        levels.append((lw, lh, dds_bytes[off:off + sz]))
+        off += sz
+        if lw == 1 and lh == 1:
+            break
+        lw, lh = max(1, lw // 2), max(1, lh // 2)
+    return fmt, w, h, levels
+
+
+def bake_pvrt_via_host_tools(
+    tc: Toolchain,
+    img,
+    fmt: str,
+    generate_mips: bool,
+) -> Tuple[bytes, int, int, int]:
+    """Encode image to SGX543-ready PVRTC via local psp2pvrt64 + psp2gxt."""
+    if not (tc.psp2pvrt and tc.psp2gxt):
+        raise RuntimeError(
+            f"Format '{fmt}' requires local psp2pvrt64 + psp2gxt (pass --tools-dir) or choose p8/p4/dxt1/rgba4444."
+        )
+    w, h = img.size
+    pw, ph = max(8, next_pow2(w)), max(8, next_pow2(h))
+    if fmt in ("pvrt2", "pvrtii2"):
+        pw = max(16, pw)
+    if (pw, ph) != (w, h):
+        img = img.resize((pw, ph), Image.Resampling.LANCZOS)
+        w, h = pw, ph
+
+    with tempfile.TemporaryDirectory(prefix="vbake_pvrt_") as td:
+        td_path = Path(td)
+        tga_p = td_path / "in.tga"
+        pvr_p = td_path / "mid.pvr"
+        gxt_p = td_path / "out.gxt"
+        img.convert("RGBA").save(tga_p)
+
+        pvrt_cmd = [
+            str(tc.psp2pvrt),
+            "-i", str(tga_p),
+            "-o", str(pvr_p),
+            "-f", PVRT_TOOL_FMT_ARG[fmt],
+            "-m", "-1" if generate_mips else "0",
+        ]
+        r1 = subprocess.run(pvrt_cmd, capture_output=True, text=True)
+        if r1.returncode != 0 or not pvr_p.is_file():
+            raise RuntimeError(f"psp2pvrt failed:\n{r1.stdout}\n{r1.stderr}")
+
+        r2 = subprocess.run([str(tc.psp2gxt), "-i", str(pvr_p), "-o", str(gxt_p)], capture_output=True, text=True)
+        if r2.returncode != 0 or not gxt_p.is_file():
+            raise RuntimeError(f"psp2gxt failed:\n{r2.stdout}\n{r2.stderr}")
+
+        gxt = gxt_p.read_bytes()
+        if gxt[:4] != b"GXT\x00":
+            raise RuntimeError("Unexpected GXT output header")
+        off, sz, _pidx, _flags, _ttype, _gfmt, wh, mips = struct.unpack_from("<8I", gxt, 32)
+        gw = wh & 0xFFFF
+        gh = (wh >> 16) & 0xFFFF
+        return gxt[off:off + sz], gw, gh, max(1, mips)
+
+
+@dataclass
+class BakedTexture:
+    name: str
+    hash64: int
+    width: int
+    height: int
+    mip_count: int
+    fmt_name: str
+    flags: int
+    src_bytes: int
+    pixel_data: bytes
+    palette_data: bytes = b""
+
+
+def choose_auto_format(img, tc: Toolchain) -> str:
+    """Pick the most CDRAM-efficient SGX543 format without unnecessary quality loss."""
+    rgba = img.convert("RGBA")
+    w, h = rgba.size
+    has_alpha = False
+    uniq_count = 999999
+    if np is not None:
+        arr = np.asarray(rgba, dtype=np.uint8)
+        has_alpha = bool((arr[:, :, 3] < 255).any())
+        packed = arr.view(np.uint32).ravel()
+        # Fast cap check: unique colors
+        uniq_count = len(np.unique(packed))
+    else:
+        colors = rgba.getcolors(maxcolors=257)
+        if colors is not None:
+            uniq_count = len(colors)
+        alpha_band = rgba.getchannel("A")
+        has_alpha = alpha_band.getextrema()[0] < 255
+
+    if uniq_count <= 16:
+        return "p4"
+    if uniq_count <= 256:
+        return "p8"
+    if tc.psp2pvrt and tc.psp2gxt and is_pow2(w) and is_pow2(h) and w >= 8 and h >= 8:
+        return "pvrt4"
+    if not has_alpha and np is not None and w >= 4 and h >= 4:
+        return "dxt1"
+    return "p8"
+
+
+def bake_single_texture(
+    path: Path,
+    name: str,
+    fmt: str,
+    tc: Toolchain,
+    generate_mips: bool = True,
+    srgb: bool = False,
+    swizzle: bool = True,
+) -> BakedTexture:
+    h64 = fnv1a64(name)
+    # Fast path for pre-compressed .dds DXT1/3/5 inputs
+    if path.suffix.lower() == ".dds" and fmt in ("auto", "dxt1", "dxt3", "dxt5"):
+        raw_dds = path.read_bytes()
+        try:
+            dds_fmt, w, h, levels = parse_dds_dxt(raw_dds)
+            if fmt == "auto" or fmt == dds_fmt:
+                blk_size = 8 if dds_fmt == "dxt1" else 16
+                blob = bytearray()
+                for lw, lh, blk_bytes in levels:
+                    bw, bh = max(1, (lw + 3) // 4), max(1, (lh + 3) // 4)
+                    blob.extend(swizzle_to_sgx(blk_bytes, bw, bh, blk_size) if swizzle else blk_bytes)
+                pad = align_up(len(blob), 16) - len(blob)
+                if pad:
+                    blob.extend(b"\x00" * pad)
+                flags = (TEX_FLAG_SWIZZLED if swizzle else 0) | (TEX_FLAG_SRGB if srgb else 0)
+                if not (is_pow2(w) and is_pow2(h)):
+                    flags |= TEX_FLAG_NPOT
+                return BakedTexture(
+                    name=name, hash64=h64, width=w, height=h, mip_count=len(levels),
+                    fmt_name=dds_fmt, flags=flags, src_bytes=w * h * 4, pixel_data=bytes(blob),
+                )
+        except ValueError:
+            pass  # Fall through to Pillow if uncompressed DDS
+
+    if Image is None:
+        raise RuntimeError("Pillow (PIL) is required to bake PNG/TGA/BMP images. Install with: pip install pillow")
+
+    img = Image.open(path).convert("RGBA")
+    w, h = img.size
+    src_bytes = w * h * 4
+    has_alpha = img.getchannel("A").getextrema()[0] < 255
+
+    actual_fmt = choose_auto_format(img, tc) if fmt == "auto" else fmt.lower()
+    if actual_fmt not in TEX_FMT_IDS:
+        raise ValueError(f"Unknown texture format '{actual_fmt}'")
+
+    flags = (TEX_FLAG_SRGB if srgb else 0) | (TEX_FLAG_HAS_ALPHA if has_alpha else 0)
+
+    # 1. Hardware PVRTC via psp2pvrt64 + psp2gxt
+    if actual_fmt in PVRT_TOOL_FMT_ARG:
+        blob, gw, gh, mips = bake_pvrt_via_host_tools(tc, img, actual_fmt, generate_mips)
+        flags |= TEX_FLAG_SWIZZLED
+        if not (is_pow2(gw) and is_pow2(gh)):
+            flags |= TEX_FLAG_NPOT
+        return BakedTexture(
+            name=name, hash64=h64, width=gw, height=gh, mip_count=mips,
+            fmt_name=actual_fmt, flags=flags, src_bytes=src_bytes, pixel_data=blob,
+        )
+
+    # 2. Native SGX543 Paletted P4 / P8 (quantize once, share palette across mip levels!)
+    if actual_fmt in ("p4", "p8"):
+        max_colors = 16 if actual_fmt == "p4" else 256
+        # Quantize RGBA using Fast Octree (preserves alpha!)
+        q_method = Image.Quantize.FASTOCTREE
+        q0 = img.quantize(colors=max_colors, method=q_method, dither=Image.Dither.NONE)
+        # Extract RGBA palette (Pillow RGBA fastoctree stores RGB in getpalette + transparency in info['transparency'])
+        raw_pal = q0.getpalette() or []
+        pal_rgba = bytearray(max_colors * 4)
+        trans = q0.info.get("transparency")
+        for i in range(max_colors):
+            r = raw_pal[i * 3] if (i * 3 + 2) < len(raw_pal) else 0
+            g = raw_pal[i * 3 + 1] if (i * 3 + 2) < len(raw_pal) else 0
+            b = raw_pal[i * 3 + 2] if (i * 3 + 2) < len(raw_pal) else 0
+            if isinstance(trans, (bytes, bytearray)) and i < len(trans):
+                a = trans[i]
+            elif isinstance(trans, int) and i == trans:
+                a = 0
+            else:
+                a = 255
+            pal_rgba[i * 4:i * 4 + 4] = bytes([r, g, b, a])
+
+        # Build mip chain mapped to the same shared palette
+        # Note: SGX543 swizzled mipmaps work best on POT; for NPOT disable mips unless requested
+        do_mips = generate_mips and is_pow2(w) and is_pow2(h)
+        blob = bytearray()
+        lw, lh = w, h
+        cur_img = img
+        mips = 0
+        while True:
+            if mips == 0:
+                idx_bytes = q0.tobytes()
+            else:
+                # Map downsampled RGBA mip pixels to nearest entry in pal_rgba
+                if np is not None:
+                    pal_arr = np.frombuffer(pal_rgba, dtype=np.uint8).reshape(max_colors, 4).astype(np.int32)
+                    px = np.asarray(cur_img, dtype=np.int32).reshape(-1, 4)
+                    # Chunked nearest-neighbor for bounded memory
+                    out_idx = np.empty(len(px), dtype=np.uint8)
+                    for start in range(0, len(px), 4096):
+                        chunk = px[start:start + 4096]
+                        d = ((chunk[:, None, :] - pal_arr[None, :, :]) ** 2).sum(axis=-1)
+                        out_idx[start:start + 4096] = d.argmin(axis=1).astype(np.uint8)
+                    idx_bytes = out_idx.tobytes()
+                else:
+                    idx_bytes = cur_img.quantize(palette=q0, dither=Image.Dither.NONE).tobytes()
+
+            if actual_fmt == "p4":
+                if swizzle:
+                    blob.extend(swizzle_p4_to_sgx(idx_bytes, lw, lh))
+                else:
+                    # Pack linear P4 (low nibble = even X)
+                    lin = bytearray(((lw * lh) + 1) // 2)
+                    for k in range(0, lw * lh, 2):
+                        lo = idx_bytes[k] & 0x0F
+                        hi = (idx_bytes[k + 1] & 0x0F) if (k + 1) < (lw * lh) else 0
+                        lin[k // 2] = lo | (hi << 4)
+                    blob.extend(lin)
+            else:
+                blob.extend(swizzle_to_sgx(idx_bytes, lw, lh, 1) if swizzle else idx_bytes)
+
+            mips += 1
+            if not do_mips or (lw == 1 and lh == 1):
+                break
+            lw, lh = max(1, lw // 2), max(1, lh // 2)
+            cur_img = cur_img.resize((lw, lh), Image.Resampling.BOX)
+
+        pad = align_up(len(blob), 16) - len(blob)
+        if pad:
+            blob.extend(b"\x00" * pad)
+        if swizzle:
+            flags |= TEX_FLAG_SWIZZLED
+        if not (is_pow2(w) and is_pow2(h)):
+            flags |= TEX_FLAG_NPOT
+        return BakedTexture(
+            name=name, hash64=h64, width=w, height=h, mip_count=mips,
+            fmt_name=actual_fmt, flags=flags, src_bytes=src_bytes,
+            pixel_data=bytes(blob), palette_data=bytes(pal_rgba),
+        )
+
+    # 3. DXT1 from PNG/TGA (clean-room numpy BC1 + SGX543 Morton block swizzle)
+    if actual_fmt == "dxt1":
+        do_mips = generate_mips and is_pow2(w) and is_pow2(h)
+        blob = bytearray()
+        lw, lh = w, h
+        cur_img = img
+        mips = 0
+        while True:
+            blk = encode_dxt1_rgba(cur_img.tobytes(), lw, lh)
+            bw, bh = max(1, (lw + 3) // 4), max(1, (lh + 3) // 4)
+            blob.extend(swizzle_to_sgx(blk, bw, bh, 8) if swizzle else blk)
+            mips += 1
+            if not do_mips or (lw == 1 and lh == 1):
+                break
+            lw, lh = max(1, lw // 2), max(1, lh // 2)
+            cur_img = cur_img.resize((lw, lh), Image.Resampling.BOX)
+        pad = align_up(len(blob), 16) - len(blob)
+        if pad:
+            blob.extend(b"\x00" * pad)
+        if swizzle:
+            flags |= TEX_FLAG_SWIZZLED
+        if not (is_pow2(w) and is_pow2(h)):
+            flags |= TEX_FLAG_NPOT
+        return BakedTexture(
+            name=name, hash64=h64, width=w, height=h, mip_count=mips,
+            fmt_name="dxt1", flags=flags, src_bytes=src_bytes, pixel_data=bytes(blob),
+        )
+
+    if actual_fmt in ("dxt3", "dxt5"):
+        raise RuntimeError(f"Encoding '{actual_fmt}' from PNG/TGA requires pre-compressed .dds input; use pvrt4, dxt1, p8, or rgba4444.")
+
+    # 4. Uncompressed SGX543 formats (RGBA8, RGB565, RGBA4444, RGBA5551, U8, L8A8)
+    do_mips = generate_mips and is_pow2(w) and is_pow2(h)
+    blob = bytearray()
+    lw, lh = w, h
+    cur_img = img
+    mips = 0
+    while True:
+        conv, bpp = convert_uncompressed_pixels(cur_img.tobytes(), actual_fmt)
+        blob.extend(swizzle_to_sgx(conv, lw, lh, bpp) if swizzle else conv)
+        mips += 1
+        if not do_mips or (lw == 1 and lh == 1):
+            break
+        lw, lh = max(1, lw // 2), max(1, lh // 2)
+        cur_img = cur_img.resize((lw, lh), Image.Resampling.BOX)
+
+    pad = align_up(len(blob), 16) - len(blob)
+    if pad:
+        blob.extend(b"\x00" * pad)
+    if swizzle:
+        flags |= TEX_FLAG_SWIZZLED
+    if not (is_pow2(w) and is_pow2(h)):
+        flags |= TEX_FLAG_NPOT
+    return BakedTexture(
+        name=name, hash64=h64, width=w, height=h, mip_count=mips,
+        fmt_name=actual_fmt, flags=flags, src_bytes=src_bytes, pixel_data=bytes(blob),
+    )
+
+
+def pack_vgxt(textures: List[BakedTexture], out_path: Path) -> None:
+    """Pack pre-swizzled textures into a 64-byte aligned .vgxt bank."""
+    seen: Dict[int, str] = {}
+    for t in textures:
+        if t.hash64 in seen:
+            raise ValueError(f"Texture hash collision/duplicate 0x{t.hash64:016x}: {t.name} vs {seen[t.hash64]}")
+        seen[t.hash64] = t.name
+
+    items = sorted(textures, key=lambda t: t.hash64)
+    hdr_size = 32
+    dir_size = len(items) * 48
+    str_offset = hdr_size + dir_size
+
+    str_blob = bytearray()
+    name_offsets: List[int] = []
+    for t in items:
+        name_offsets.append(str_offset + len(str_blob))
+        str_blob.extend(t.name.encode("utf-8") + b"\x00")
+
+    data_base = align_up(str_offset + len(str_blob), 64)
+    str_pad = data_base - (str_offset + len(str_blob))
+
+    payload = bytearray()
+    tex_offsets: List[int] = []
+    pal_offsets: List[int] = []
+    for t in items:
+        # 64-byte align each texture payload for DMA / CDRAM efficiency
+        p0 = align_up(len(payload), 64)
+        if p0 > len(payload):
+            payload.extend(b"\x00" * (p0 - len(payload)))
+        tex_offsets.append(data_base + len(payload))
+        payload.extend(t.pixel_data)
+
+        if t.palette_data:
+            pp = align_up(len(payload), 64)
+            if pp > len(payload):
+                payload.extend(b"\x00" * (pp - len(payload)))
+            pal_offsets.append(data_base + len(payload))
+            payload.extend(t.palette_data)
+        else:
+            pal_offsets.append(0)
+
+    dir_fmt = "<QIIIIIHHBBBBIII"
+    assert struct.calcsize(dir_fmt) == 48
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("wb") as f:
+        f.write(struct.pack("<4sIIIIIII", b"VGXT", 1, len(items), 0, hdr_size, str_offset, data_base, 0))
+        for t, noff, doff, poff in zip(items, name_offsets, tex_offsets, pal_offsets):
+            f.write(struct.pack(
+                dir_fmt,
+                t.hash64,
+                noff,
+                doff,
+                len(t.pixel_data),
+                poff,
+                len(t.palette_data),
+                t.width,
+                t.height,
+                t.mip_count,
+                TEX_FMT_IDS[t.fmt_name],
+                t.flags,
+                0,
+                t.src_bytes,
+                0,
+                0,
+            ))
+        f.write(str_blob)
+        if str_pad:
+            f.write(b"\x00" * str_pad)
+        f.write(payload)
+
+
+# =============================================================================
+# CLI Subcommands
+# =============================================================================
+
+def cmd_probe(args: argparse.Namespace) -> int:
+    tc = discover_toolchain(args.tools_dir)
+    rows = [
+        ("psp2cgc (offline Cg->GXP)", tc.psp2cgc),
+        ("psp2shaderperf (SGX543 USSE audit)", tc.psp2shaderperf),
+        ("psp2gxpstrip (GXP symbol stripper)", tc.psp2gxpstrip),
+        ("psp2pvrt64 (PVRTC2/4 compressor)", tc.psp2pvrt),
+        ("psp2gxt (GXT hardware swizzler)", tc.psp2gxt),
+        ("PVRTexToolCLI (open PVRTC alt)", tc.pvrtextool),
+        ("vita-agent (remote Vita fallback)", tc.vita_agent),
+    ]
+    print("=== VitaBake Toolchain Probe ===")
+    for label, p in rows:
+        status = str(p) if p else "not found"
+        print(f"  {label:<36} : {status}")
+    print(f"  {'Python Pillow (PIL)':<36} : {'available' if Image is not None else 'missing'}")
+    print(f"  {'Python NumPy (fast swizzle/DXT1)':<36} : {'available' if np is not None else 'missing'}")
+    return 0
+
+
+def _collect_shader_inputs(inputs: Sequence[str]) -> List[Path]:
+    found: List[Path] = []
+    exts = {".cg", ".vcg", ".fcg"}
+    for item in inputs:
+        p = Path(item)
+        if p.is_dir():
+            for f in sorted(p.rglob("*")):
+                if f.is_file() and f.suffix.lower() in exts:
+                    found.append(f)
+        elif p.is_file():
+            found.append(p)
+        else:
+            raise FileNotFoundError(f"Shader input not found: {item}")
+    return found
+
+
+def cmd_shaders(args: argparse.Namespace) -> int:
+    tc = discover_toolchain(args.tools_dir)
+    files = _collect_shader_inputs(args.inputs)
+    if not files:
+        print("No .cg shader files found.", file=sys.stderr)
+        return 1
+
+    cache_dir = Path(args.cache_dir) if args.cache_dir else None
+    if cache_dir:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+
+    bank_entries: List[Tuple[int, str, bytes, int]] = []
+    reports: List[ShaderPerfReport] = []
+    cache_hits = 0
+
+    with tempfile.TemporaryDirectory(prefix="vbake_sh_") as td:
+        td_path = Path(td)
+        for idx, src in enumerate(files):
+            src_text = src.read_text(encoding="utf-8", errors="replace")
+            stage = detect_shader_stage(src, src_text)
+            stage_str = "vert" if stage == STAGE_VERTEX else "frag"
+            name = src.stem
+
+            cache_key = hashlib.sha256(
+                f"{src_text}|{stage}|{args.opt}|{args.fast_precision}|{args.entry}|{args.strip}|{args.include}|{args.define}".encode("utf-8")
+            ).hexdigest()[:24]
+            cached_gxp = (cache_dir / f"{cache_key}.gxp") if cache_dir else None
+            tmp_gxp = td_path / f"{idx}_{name}.gxp"
+
+            if cached_gxp and cached_gxp.is_file():
+                gxp_bytes = cached_gxp.read_bytes()
+                tmp_gxp.write_bytes(gxp_bytes)
+                cache_hits += 1
+            else:
+                gxp_bytes, diag = compile_cg_psp2cgc(
+                    tc, src, tmp_gxp, stage,
+                    opt_level=args.opt,
+                    fast_precision=args.fast_precision,
+                    entry=args.entry,
+                    include_dirs=args.include or (),
+                    defines=args.define or (),
+                    strip=args.strip,
+                )
+                # Write final bytes back to tmp_gxp for shaderperf
+                tmp_gxp.write_bytes(gxp_bytes)
+                if cached_gxp:
+                    cached_gxp.write_bytes(gxp_bytes)
+                if args.verbose and diag:
+                    for ln in diag:
+                        print(f"  [{name}] {ln}")
+
+            eflags = stage | (SHADER_FLAG_STRIPPED if (args.strip and tc.psp2gxpstrip) else 0)
+            h64 = fnv1a64(name)
+            bank_entries.append((h64, name, gxp_bytes, eflags))
+
+            if args.audit or args.audit_md or args.audit_json:
+                # Note: run shaderperf before stripping if available, or directly on gxp (psp2shaderperf works on stripped GXPs too!)
+                rep = run_shaderperf(tc, tmp_gxp, name, stage_str)
+                if rep:
+                    reports.append(rep)
+
+    out_path = Path(args.output)
+    pack_vgxb(bank_entries, out_path, bank_flags=0)
+    print(f"Baked {len(bank_entries)} shaders ({cache_hits} cached) -> {out_path} ({out_path.stat().st_size:,} bytes)")
+
+    if args.emit_header:
+        emit_shader_header(bank_entries, Path(args.emit_header))
+        print(f"Emitted C header -> {args.emit_header}")
+
+    if reports:
+        write_audit_reports(
+            reports,
+            md_path=Path(args.audit_md) if args.audit_md else None,
+            json_path=Path(args.audit_json) if args.audit_json else None,
+        )
+    return 0
+
+
+def cmd_harvest(args: argparse.Namespace) -> int:
+    """Ingest a VitaLens runtime shader-miss dump (shaders/manifest.tsv + *.cg)."""
+    tc = discover_toolchain(args.tools_dir)
+    dump_dir = Path(args.dump_dir)
+    manifest = dump_dir / "manifest.tsv"
+    if not manifest.is_file():
+        print(f"VitaLens manifest.tsv not found in {dump_dir}", file=sys.stderr)
+        return 1
+
+    rows: List[Tuple[int, str, Path]] = []
+    seen_hashes = set()
+    for line in manifest.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        h64 = int(parts[0], 16)
+        if h64 in seen_hashes:
+            continue
+        seen_hashes.add(h64)
+        ext = parts[1].strip() or "cg"
+        src = dump_dir / f"{parts[0]}.{ext}"
+        if src.is_file():
+            rows.append((h64, ext, src))
+
+    if not rows:
+        print("No valid harvested shaders found in manifest.tsv.", file=sys.stderr)
+        return 1
+
+    bank_entries: List[Tuple[int, str, bytes, int]] = []
+    reports: List[ShaderPerfReport] = []
+    raw_hash_mode = (args.key_mode == "raw-hash")
+
+    with tempfile.TemporaryDirectory(prefix="vbake_harv_") as td:
+        td_path = Path(td)
+        for idx, (h64, ext, src) in enumerate(rows):
+            src_text = src.read_text(encoding="utf-8", errors="replace")
+            if ext.lower() in ("vp", "vs", "vert", "vcg"):
+                stage = STAGE_VERTEX
+            elif ext.lower() in ("fp", "fs", "frag", "fcg"):
+                stage = STAGE_FRAGMENT
+            else:
+                stage = detect_shader_stage(src, src_text)
+            stage_str = "vert" if stage == STAGE_VERTEX else "frag"
+            prefix = "v" if stage == STAGE_VERTEX else "f"
+            name = f"{prefix}_{h64:016x}"
+            tmp_gxp = td_path / f"{idx}_{name}.gxp"
+
+            gxp_bytes, _ = compile_cg_psp2cgc(
+                tc, src, tmp_gxp, stage,
+                opt_level=args.opt,
+                fast_precision=args.fast_precision,
+                strip=args.strip,
+            )
+            tmp_gxp.write_bytes(gxp_bytes)
+            eflags = stage | (SHADER_FLAG_STRIPPED if (args.strip and tc.psp2gxpstrip) else 0)
+            entry_hash = h64 if raw_hash_mode else fnv1a64(name)
+            bank_entries.append((entry_hash, name, gxp_bytes, eflags))
+
+            if args.audit or args.audit_md or args.audit_json:
+                rep = run_shaderperf(tc, tmp_gxp, name, stage_str)
+                if rep:
+                    reports.append(rep)
+
+    out_path = Path(args.output)
+    pack_vgxb(bank_entries, out_path, bank_flags=(SBANK_FLAG_RAW_HASH if raw_hash_mode else 0))
+    print(f"Harvested & baked {len(bank_entries)} runtime shaders -> {out_path} ({out_path.stat().st_size:,} bytes, key_mode={args.key_mode})")
+    if reports:
+        write_audit_reports(
+            reports,
+            md_path=Path(args.audit_md) if args.audit_md else None,
+            json_path=Path(args.audit_json) if args.audit_json else None,
+        )
+    return 0
+
+
+def cmd_audit(args: argparse.Namespace) -> int:
+    tc = discover_toolchain(args.tools_dir)
+    if not tc.psp2shaderperf:
+        print("psp2shaderperf not found. Pass --tools-dir <path> or set VITA_HOST_TOOLS.", file=sys.stderr)
+        return 1
+
+    reports: List[ShaderPerfReport] = []
+    with tempfile.TemporaryDirectory(prefix="vbake_audit_") as td:
+        td_path = Path(td)
+        for item in args.inputs:
+            p = Path(item)
+            if p.is_file() and p.suffix.lower() in (".vgxb", ".gxb"):
+                blob = p.read_bytes()
+                if len(blob) < 16 or blob[:4] != b"VGXB":
+                    raise ValueError(f"Not a valid VGXB bank: {p}")
+                _, ver, count, _ = struct.unpack_from("<4sIII", blob, 0)
+                for i in range(count):
+                    _, noff, doff, dsz, eflags = struct.unpack_from("<QIIII", blob, 16 + i * 24)
+                    end = blob.index(b"\x00", noff)
+                    name = blob[noff:end].decode("utf-8", errors="replace")
+                    stage_id = eflags & 0x03
+                    stage_str = "vert" if stage_id == STAGE_VERTEX else ("frag" if stage_id == STAGE_FRAGMENT else "gxp")
+                    tmp = td_path / f"b_{i}.gxp"
+                    tmp.write_bytes(blob[doff:doff + dsz])
+                    rep = run_shaderperf(tc, tmp, name, stage_str)
+                    if rep:
+                        reports.append(rep)
+            elif p.is_dir():
+                for f in sorted(p.rglob("*.gxp")):
+                    rep = run_shaderperf(tc, f, f.stem, "gxp")
+                    if rep:
+                        reports.append(rep)
+            elif p.is_file():
+                rep = run_shaderperf(tc, p, p.stem, "gxp")
+                if rep:
+                    reports.append(rep)
+
+    if not reports:
+        print("No .gxp shaders audited.", file=sys.stderr)
+        return 1
+
+    write_audit_reports(
+        reports,
+        md_path=Path(args.md) if args.md else None,
+        json_path=Path(args.json) if args.json else None,
+    )
+    return 0
+
+
+def cmd_textures(args: argparse.Namespace) -> int:
+    tc = discover_toolchain(args.tools_dir)
+    img_exts = {".png", ".tga", ".bmp", ".dds", ".jpg", ".jpeg"}
+    files: List[Tuple[Path, str]] = []
+
+    for item in args.inputs:
+        p = Path(item)
+        if p.is_dir():
+            for f in sorted(p.rglob("*")):
+                if f.is_file() and f.suffix.lower() in img_exts:
+                    rel = f.relative_to(p).with_suffix("").as_posix()
+                    files.append((f, rel))
+        elif p.is_file():
+            files.append((p, p.stem))
+        else:
+            raise FileNotFoundError(f"Texture input not found: {item}")
+
+    if not files:
+        print("No input textures found.", file=sys.stderr)
+        return 1
+
+    baked: List[BakedTexture] = []
+    total_src = 0
+    total_dst = 0
+    for f, name in files:
+        bt = bake_single_texture(
+            f, name, args.format, tc,
+            generate_mips=not args.no_mips,
+            srgb=args.srgb,
+            swizzle=not args.linear,
+        )
+        baked.append(bt)
+        total_src += bt.src_bytes
+        total_dst += len(bt.pixel_data) + len(bt.palette_data)
+        if args.verbose:
+            ratio = (1.0 - (len(bt.pixel_data) + len(bt.palette_data)) / max(1, bt.src_bytes)) * 100.0
+            print(f"  {bt.name:<28} {bt.width:>4}x{bt.height:<4} mips={bt.mip_count:<2} {bt.fmt_name.upper():<8} "
+                  f"{len(bt.pixel_data):>8,}B (pal {len(bt.palette_data):>4}B)  saved {ratio:5.1f}%")
+
+    out_path = Path(args.output)
+    pack_vgxt(baked, out_path)
+    savings = (1.0 - total_dst / max(1, total_src)) * 100.0
+    print(
+        f"Baked {len(baked)} textures -> {out_path} ({out_path.stat().st_size:,} bytes) | "
+        f"CDRAM: {total_src / 1024:.1f} KiB RGBA8 -> {total_dst / 1024:.1f} KiB baked ({savings:.1f}% saved)"
+    )
+
+    if args.emit_header:
+        guard = sanitize_c_ident(Path(args.emit_header).name)
+        lines = [
+            "/* Auto-generated by VitaBake — do not edit by hand */",
+            f"#ifndef {guard}",
+            f"#define {guard}",
+            "#include <stdint.h>",
+            "",
+        ]
+        for t in sorted(baked, key=lambda x: x.name):
+            cid = sanitize_c_ident(t.name)
+            lines.append(f'#define VBAKE_TEX_NAME_{cid} "{t.name}"')
+            lines.append(f"#define VBAKE_TEX_HASH_{cid} 0x{t.hash64:016X}ULL")
+        lines.extend(["", f"#endif /* {guard} */"])
+        Path(args.emit_header).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return 0
+
+
+def cmd_inspect(args: argparse.Namespace) -> int:
+    p = Path(args.bank)
+    blob = p.read_bytes()
+    if len(blob) < 16:
+        print("File too small.", file=sys.stderr)
+        return 1
+    magic = blob[:4]
+    if magic == b"VGXB":
+        _, ver, count, flags = struct.unpack_from("<4sIII", blob, 0)
+        print(f"VGXB Shader Bank: {p} | version={ver} entries={count} flags=0x{flags:x} size={len(blob):,}B")
+        for i in range(count):
+            h, noff, doff, dsz, eflags = struct.unpack_from("<QIIII", blob, 16 + i * 24)
+            end = blob.index(b"\x00", noff)
+            name = blob[noff:end].decode("utf-8", errors="replace")
+            stg = {0: "unk", 1: "vert", 2: "frag"}.get(eflags & 3, "unk")
+            gxp_ok = (blob[doff:doff + 4] == b"GXP\x00")
+            print(f"  [{i:>3}] 0x{h:016x}  {stg:<4}  {dsz:>7,}B  gxp={'OK' if gxp_ok else 'BAD'}  {name}")
+        return 0
+
+    if magic == b"VGXT":
+        _, ver, count, flags, dir_off, str_off, data_off, _ = struct.unpack_from("<4sIIIIIII", blob, 0)
+        print(f"VGXT Texture Bank: {p} | version={ver} entries={count} dir={dir_off} str={str_off} data={data_off} size={len(blob):,}B")
+        for i in range(count):
+            h, noff, doff, dsz, poff, psz, w, hgt, mips, fmt, tflags, _, src_b, _, _ = struct.unpack_from(
+                "<QIIIIIHHBBBBIII", blob, dir_off + i * 48
+            )
+            end = blob.index(b"\x00", noff)
+            name = blob[noff:end].decode("utf-8", errors="replace")
+            fname = TEX_FMT_NAMES.get(fmt, f"FMT{fmt}")
+            swz = "SWZ" if (tflags & TEX_FLAG_SWIZZLED) else "LIN"
+            print(f"  [{i:>3}] 0x{h:016x}  {w:>4}x{hgt:<4} m={mips:<2} {fname:<8} {swz}  {dsz:>8,}B (pal {psz:>4}B)  {name}")
+        return 0
+
+    print(f"Unknown bank magic: {magic!r}", file=sys.stderr)
+    return 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="vitabake", description="VitaBake offline shader & texture pipeline for PS Vita")
+    ap.add_argument("--tools-dir", help="Optional path to host tools (psp2cgc, psp2shaderperf, psp2pvrt64, psp2gxt)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_probe = sub.add_parser("probe", help="Check available local backends and Python dependencies")
+    p_probe.set_defaults(func=cmd_probe)
+
+    p_sh = sub.add_parser("shaders", help="Compile .cg shaders and pack into a .vgxb bank")
+    p_sh.add_argument("inputs", nargs="+", help="Input .cg files or directories")
+    p_sh.add_argument("-o", "--output", required=True, help="Output .vgxb shader bank path")
+    p_sh.add_argument("-O", "--opt", type=int, default=4, choices=range(0, 5), help="Optimization level (0-4, default 4)")
+    p_sh.add_argument("--fast-precision", action="store_true", help="Pass -fastprecision to psp2cgc")
+    p_sh.add_argument("--entry", default="main", help="Shader entry function (default: main)")
+    p_sh.add_argument("-I", "--include", action="append", help="Include search path")
+    p_sh.add_argument("-D", "--define", action="append", help="Preprocessor macro definition")
+    p_sh.add_argument("--no-strip", dest="strip", action="store_false", default=True, help="Disable psp2gxpstrip")
+    p_sh.add_argument("--cache-dir", default=".vitabake_cache", help="Incremental compile cache directory")
+    p_sh.add_argument("--audit", action="store_true", help="Run SGX543 USSE performance audit")
+    p_sh.add_argument("--audit-md", help="Write Markdown USSE audit report")
+    p_sh.add_argument("--audit-json", help="Write JSON USSE audit report")
+    p_sh.add_argument("--emit-header", help="Emit C header with shader name/hash macros")
+    p_sh.add_argument("-v", "--verbose", action="store_true")
+    p_sh.set_defaults(func=cmd_shaders)
+
+    p_harv = sub.add_parser("harvest", help="Bake a VitaLens runtime shader-miss dump into a .vgxb bank")
+    p_harv.add_argument("dump_dir", help="Directory containing VitaLens manifest.tsv and *.cg files")
+    p_harv.add_argument("-o", "--output", required=True, help="Output .vgxb shader bank path")
+    p_harv.add_argument("--key-mode", choices=("raw-hash", "name"), default="raw-hash",
+                        help="Key bank by raw 64-bit runtime hash (default) or FNV-1a(v_<hash>/f_<hash>)")
+    p_harv.add_argument("-O", "--opt", type=int, default=4, choices=range(0, 5))
+    p_harv.add_argument("--fast-precision", action="store_true")
+    p_harv.add_argument("--no-strip", dest="strip", action="store_false", default=True)
+    p_harv.add_argument("--audit", action="store_true")
+    p_harv.add_argument("--audit-md")
+    p_harv.add_argument("--audit-json")
+    p_harv.set_defaults(func=cmd_harvest)
+
+    p_aud = sub.add_parser("audit", help="Run SGX543 USSE audit on .gxp files, directories, or a .vgxb bank")
+    p_aud.add_argument("inputs", nargs="+", help=".gxp files, directories, or .vgxb banks")
+    p_aud.add_argument("--md", help="Write Markdown report")
+    p_aud.add_argument("--json", help="Write JSON report")
+    p_aud.set_defaults(func=cmd_audit)
+
+    p_tex = sub.add_parser("textures", help="Bake PNG/TGA/BMP/DDS textures into a pre-swizzled .vgxt bank")
+    p_tex.add_argument("inputs", nargs="+", help="Input texture files or directories")
+    p_tex.add_argument("-o", "--output", required=True, help="Output .vgxt texture bank path")
+    p_tex.add_argument("-f", "--format", default="auto",
+                       choices=("auto",) + tuple(TEX_FMT_IDS.keys()),
+                       help="Target SGX543 texture format (default: auto)")
+    p_tex.add_argument("--no-mips", action="store_true", help="Disable mipmap chain generation")
+    p_tex.add_argument("--linear", action="store_true", help="Keep linear layout instead of SGX543 Morton swizzle")
+    p_tex.add_argument("--srgb", action="store_true", help="Mark baked textures as sRGB")
+    p_tex.add_argument("--emit-header", help="Emit C header with texture name/hash macros")
+    p_tex.add_argument("-v", "--verbose", action="store_true")
+    p_tex.set_defaults(func=cmd_textures)
+
+    p_ins = sub.add_parser("inspect", help="Inspect and verify a .vgxb or .vgxt bank")
+    p_ins.add_argument("bank", help="Path to .vgxb or .vgxt file")
+    p_ins.set_defaults(func=cmd_inspect)
+
+    return ap
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
